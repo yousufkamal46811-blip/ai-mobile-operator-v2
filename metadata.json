@@ -1,0 +1,6 @@
+{
+  "name": "AI Mobile Operator",
+  "description": "Standalone on-device autonomous Android GUI and full-duplex Gemini Live voice agent with Set-of-Mark vision grounding, Ghost HUD, Banglish customer CRM, and biometric encrypted vault.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

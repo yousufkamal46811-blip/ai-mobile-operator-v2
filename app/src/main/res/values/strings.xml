@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">AI Mobile Operator</string>
+    <string name="accessibility_service_label">AI Mobile Operator Screen Agent</string>
+    <string name="accessibility_service_description">Scans interactive screen elements, takes temporary Set-of-Mark screenshots, and performs user-requested taps, typing, and swipes with mandatory Human-Checkpoint pauses on sensitive screens (OTP, PIN, passwords, payments).</string>
+    <string name="notification_listener_label">AI Mobile Operator Customer Replies</string>
+    <string name="qs_tile_label">AI Operator</string>
+    <string name="channel_overlay_name">Floating Operator HUD</string>
+    <string name="channel_overlay_desc">Shows the draggable AI orb, step status pill, and emergency stop button.</string>
+    <string name="channel_live_name">Live Voice Session</string>
+    <string name="channel_live_desc">Active full-duplex voice conversation and autonomous task feedback.</string>
+</resources>

@@ -1,0 +1,80 @@
+name: Build AI Mobile Operator APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & Accept Licenses
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure Android SDK Platform & Build Tools
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-37" "build-tools;36.0.0" || true
+
+      - name: Generate Persistent Debug Keystore (if missing)
+        shell: bash
+        run: |
+          if [ ! -f app/persistent-debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore app/persistent-debug.keystore \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=AI Mobile Operator,OU=Mobile,O=iQOO Operator,L=Dhaka,ST=Dhaka,C=BD"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/persistent-debug.keystore
+            git commit -m "chore: persist debug signing keystore [skip ci]" || true
+            git push || true
+          fi
+          cp -f app/persistent-debug.keystore debug.keystore
+
+      - name: Set up Gradle (matching wrapper version)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          rm -f local.properties
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Upload AI-Mobile-Operator-APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Mobile-Operator-APK
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
