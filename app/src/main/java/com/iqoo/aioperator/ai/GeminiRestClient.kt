@@ -22,6 +22,11 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 class GeminiRestClient {
+    companion object {
+        const val BANGLA_SYSTEM_INSTRUCTION =
+            "তুমি একজন দক্ষ, ভদ্র ও বুদ্ধিমান ব্যক্তিগত এআই সহকারী। সবসময় প্রমিত, শুদ্ধ, স্বাভাবিক ও শ্রুতিমধুর বাংলাদেশি বাংলায় সংক্ষেপে কথা বলবে এবং লিখবে। আক্ষরিক বা যান্ত্রিক অনুবাদ, ভুল বানান, কিংবা হিন্দি/অস্বাভাবিক টান পরিহার করবে। কাস্টমারদের রিপ্লাই দেওয়ার সময় বিনয়ী ও পেশাদার ভাষা ব্যবহার করবে (যেমন: 'জি ভাইয়া/আপু, এটি স্টকে আছে। ডেলিভারি চার্জসহ মোট দাম পড়বে...')। টেকনিক্যাল শব্দগুলো স্বাভাবিক বাংলা কথার মতো সহজ রাখবে।"
+    }
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
@@ -140,8 +145,8 @@ class GeminiRestClient {
     ): PlannerAction = withContext(Dispatchers.IO) {
         val compactNodes = SomScreenAnnotator.buildCompactElementJson(frame.elements)
         val systemPrompt = """
-            You are AI Mobile Operator, an autonomous Android GUI agent.
-            Observe the numbered Set-of-Mark screenshot tags [1..N] and compact JSON node list.
+            $BANGLA_SYSTEM_INSTRUCTION
+            You are also controlling an Android GUI using Set-of-Mark numbered screenshot tags [1..N] and a compact JSON node list.
             Choose ONE next action and return STRICT JSON ONLY (no markdown fences):
             {
               "action": "TAP_TAG|TYPE_TEXT|SWIPE|OPEN_APP|BACK|WAIT|CLIPBOARD_MERGE_PASTE|ASK_USER|FINISH",
@@ -149,10 +154,10 @@ class GeminiRestClient {
               "text": string or null,
               "direction": "UP|DOWN|LEFT|RIGHT" or null,
               "appName": string or null,
-              "thoughtBangla": "short Bangla status thought",
-              "spokenSummary": "concise Bangla summary when FINISH or ASK_USER"
+              "thoughtBangla": "সংক্ষিপ্ত, স্বাভাবিক ও শুদ্ধ বাংলায় বর্তমান ধাপের বিবরণ",
+              "spokenSummary": "কাজ শেষ হলে বা ব্যবহারকারীর সাহায্য লাগলে ভদ্র ও সহজ বাংলায় সংক্ষিপ্ত সারসংক্ষেপ"
             }
-            Safety rules: Never enter OTP/PIN/passwords or confirm payments. If such a screen appears, return ASK_USER.
+            Safety rules: Never enter OTP, PIN, passwords, or confirm payments. If such a screen appears on a third-party app, return ASK_USER.
         """.trimIndent()
 
         val userPrompt = buildString {
@@ -243,22 +248,22 @@ class GeminiRestClient {
             "- ${it.name}: ${it.priceBdt} BDT (${it.stockStatus}) | ${it.deliveryNote}"
         }
         val prompt = buildString {
-            appendLine("Customer ($senderName) wrote: \"$customerMessage\"")
-            if (!ruleHint.isNullOrBlank()) appendLine("Matched rule template: $ruleHint")
-            if (catalogText.isNotBlank()) appendLine("Catalog:\n$catalogText")
-            appendLine("Write ONE polite, concise, ready-to-send Banglish reply (max 2 sentences). Never ask for OTP or passwords.")
+            appendLine("কাস্টমার ($senderName) লিখেছেন: \"$customerMessage\"")
+            if (!ruleHint.isNullOrBlank()) appendLine("সাজেস্ট করা টেমপ্লেট: $ruleHint")
+            if (catalogText.isNotBlank()) appendLine("প্রোডাক্ট ক্যাটালগ:\n$catalogText")
+            appendLine("উপরের তথ্যের ভিত্তিতে কাস্টমারকে পাঠানোর জন্য ১-২ বাক্যে বিনয়ী, পেশাদার ও স্বাভাবিক বাংলাদেশি বাংলায় একটি রিপ্লাই লিখুন। কখনো OTP বা পাসওয়ার্ড চাইবেন না।")
         }
         val outcome = callGenerateContentWithFallback(
             apiKey = apiKey,
             primaryModel = model,
             fallbackModel = fallbackModel,
-            systemInstruction = "You are a helpful Bangladeshi online shop assistant writing natural polite Banglish replies.",
+            systemInstruction = BANGLA_SYSTEM_INSTRUCTION,
             textPrompt = prompt,
             jpegBytes = null,
             jsonMode = false
         )
         outcome.text?.trim().orEmpty().ifBlank {
-            ruleHint ?: "Assalamu Alaikum! Apnar message peyechi. Kono product detail jante chaile janaben please."
+            ruleHint ?: "জি ভাইয়া/আপু, আপনার মেসেজটি পেয়েছি। কোনো প্রোডাক্ট সম্পর্কে জানতে চাইলে দয়া করে জানাবেন।"
         }
     }
 
@@ -291,13 +296,13 @@ class GeminiRestClient {
             apiKey = apiKey,
             primaryModel = model,
             fallbackModel = fallbackModel,
-            systemInstruction = "Reply briefly in warm, natural Bangla (1-2 spoken sentences) as AI Mobile Operator.",
+            systemInstruction = "$BANGLA_SYSTEM_INSTRUCTION সর্বোচ্চ ১-২টি সহজ ও শ্রুতিমধুর বাক্যে উত্তর দাও এবং কোনো মার্কডাউন চিহ্ন ব্যবহার করবে না।",
             textPrompt = userText,
             jpegBytes = null,
             jsonMode = false
         )
         outcome.text?.trim().orEmpty().ifBlank {
-            outcome.errorMessage ?: "আমি এখন অফলাইন/ফলব্যাক মোডে আছি। Settings থেকে Gemini API Key চেক করুন।"
+            outcome.errorMessage ?: "এই মুহূর্তে সংযোগ পাওয়া যাচ্ছে না। অনুগ্রহ করে সেটিংস ট্যাবে Gemini API Key যাচাই করুন।"
         }
     }
 

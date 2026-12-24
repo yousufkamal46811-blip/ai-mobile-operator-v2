@@ -21,6 +21,7 @@ class AutonomousTaskRunner(
     private val database: OperatorDatabase,
     private val preferences: OperatorPreferences,
     private val restClient: GeminiRestClient,
+    private val selfPackageName: String,
     private val onSpeakBangla: (String) -> Unit,
     private val onMergeAndPasteClipboard: () -> String
 ) {
@@ -80,8 +81,8 @@ class AutonomousTaskRunner(
                 )
                 val frame = service.captureSomFrame(hideOverlayBriefly = true)
 
-                // 2) Guardrail Human-Checkpoint check
-                val trigger = UiGuardrailScanner.detectCheckpointReason(frame)
+                // 2) Guardrail Human-Checkpoint check (third-party apps only)
+                val trigger = UiGuardrailScanner.detectCheckpointReason(frame, selfPackageName)
                 if (trigger != null) {
                     _state.value = AgentRunState.PausedForHuman(
                         goal = cleanGoal,
@@ -89,7 +90,7 @@ class AutonomousTaskRunner(
                         maxSteps = maxSteps,
                         triggerReason = trigger
                     )
-                    onSpeakBangla("সতর্কতা! $trigger")
+                    onSpeakBangla("একটু থামুন। $trigger")
                     database.appendAuditLog(
                         AuditLogEntry(
                             taskGoal = cleanGoal,
@@ -219,7 +220,7 @@ class AutonomousTaskRunner(
                 stuckCount = if (noChange) stuckCount + 1 else 0
 
                 if (stuckCount >= 3) {
-                    val stuckMsg = "স্ক্রিনে কোনো পরিবর্তন হচ্ছে না। একটু সাহায্য করে Continue চাপুন।"
+                    val stuckMsg = "স্ক্রিনে কোনো পরিবর্তন হচ্ছে না। অনুগ্রহ করে একটু সাহায্য করে Continue চাপুন।"
                     _state.value = AgentRunState.PausedForHuman(cleanGoal, step, maxSteps, stuckMsg)
                     onSpeakBangla(stuckMsg)
                     val gate = CompletableDeferred<Boolean>()

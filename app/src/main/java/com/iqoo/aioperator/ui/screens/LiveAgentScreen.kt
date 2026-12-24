@@ -343,7 +343,7 @@ fun LiveAgentScreen(
                             Text(
                                 text = when (agentState) {
                                     is AgentRunState.Running -> agentState.thought
-                                    is AgentRunState.PausedForHuman -> "Human Check: ${agentState.triggerReason}"
+                                    is AgentRunState.PausedForHuman -> "যাচাই প্রয়োজন: ${agentState.triggerReason}"
                                     is AgentRunState.Completed -> agentState.summaryBangla
                                     is AgentRunState.Stopped -> agentState.reason
                                     is AgentRunState.Failed -> agentState.reason

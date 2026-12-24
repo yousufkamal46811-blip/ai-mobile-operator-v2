@@ -321,7 +321,7 @@ class FloatingOrbService : LifecycleService() {
                         resume.visibility = View.GONE
                     }
                     is AgentRunState.PausedForHuman -> {
-                        pill.text = "⚠ Human Check দরকার"
+                        pill.text = "⚠ যাচাই প্রয়োজন"
                         resume.visibility = View.VISIBLE
                     }
                     is AgentRunState.Completed -> {
@@ -339,10 +339,10 @@ class FloatingOrbService : LifecycleService() {
                     AgentRunState.Idle -> {
                         resume.visibility = View.GONE
                         pill.text = when (live) {
-                            LiveSessionState.Connecting -> "Live সংযোগ হচ্ছে..."
-                            is LiveSessionState.Listening -> "🎙 ${live.statusText}"
+                            LiveSessionState.Connecting -> "সংযোগ হচ্ছে..."
+                            is LiveSessionState.Listening -> "🎙 শুনছি..."
                             is LiveSessionState.Speaking -> "🔊 বলছি..."
-                            is LiveSessionState.Fallback -> "TTS ফলব্যাক"
+                            is LiveSessionState.Fallback -> "সাধারণ ভয়েস মোড"
                             is LiveSessionState.Error -> "API Key দিন"
                             LiveSessionState.Idle -> "প্রস্তুত • Ghost HUD"
                         }

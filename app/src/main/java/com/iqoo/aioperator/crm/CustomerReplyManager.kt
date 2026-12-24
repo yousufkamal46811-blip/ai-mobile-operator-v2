@@ -50,11 +50,12 @@ class CustomerReplyManager(
         val cleanText = messageText.trim()
         if (cleanText.isEmpty()) return
 
-        // Guard against OTP/banking/security alerts even if delivered via chat apps.
-        val lower = cleanText.lowercase()
-        if (lower.contains("otp") || lower.contains("verification code") ||
-            lower.contains("bkash pin") || lower.contains("nagad pin")
-        ) {
+        // Guard against OTP/banking/security alerts using whole-word boundaries.
+        val sensitiveChatRegex = Regex(
+            pattern = """\b(otp|verification code|bkash pin|nagad pin)\b""",
+            option = RegexOption.IGNORE_CASE
+        )
+        if (sensitiveChatRegex.containsMatchIn(cleanText)) {
             return
         }
 
@@ -69,6 +70,7 @@ class CustomerReplyManager(
             replyActions[msgId] = replyAction to remoteInput
         }
 
+        val lower = cleanText.lowercase()
         val phone = bdPhoneRegex.find(cleanText)?.groupValues?.getOrNull(1)
         val appLabel = OperatorSettings.CHAT_APP_LABELS[packageName] ?: packageName.substringAfterLast('.')
         val matchedRule = database.keywordRules.value.firstOrNull { rule ->
@@ -79,7 +81,7 @@ class CustomerReplyManager(
         }
 
         val initialDraft = matchedRule?.replyTemplate
-            ?: "Assalamu Alaikum $senderName! Message peyechi, ekhon-i check kore janachchi."
+            ?: "জি ভাইয়া/আপু, আপনার মেসেজটি পেয়েছি। এখনই দেখে বিস্তারিত জানাচ্ছি।"
 
         val pending = PendingCustomerMessage(
             id = msgId,

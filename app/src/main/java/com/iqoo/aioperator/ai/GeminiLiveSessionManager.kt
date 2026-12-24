@@ -3,13 +3,16 @@ package com.iqoo.aioperator.ai
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import com.iqoo.aioperator.data.LiveSessionState
@@ -45,6 +48,7 @@ class GeminiLiveSessionManager(
     private val onToolCall: (name: String, args: JSONObject) -> String
 ) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val okHttp = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -69,6 +73,11 @@ class GeminiLiveSessionManager(
     @Volatile
     private var attemptedFallback = false
 
+    @Volatile
+    private var turnHadAudioBytes = false
+
+    private val turnTranscriptBuilder = StringBuilder()
+
     private val _state = MutableStateFlow<LiveSessionState>(LiveSessionState.Idle)
     val state: StateFlow<LiveSessionState> = _state.asStateFlow()
 
@@ -86,10 +95,16 @@ class GeminiLiveSessionManager(
         runCatching {
             tts = TextToSpeech(appContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
-                    val res = tts?.setLanguage(Locale.forLanguageTag("bn-BD"))
+                    val bdLocale = Locale("bn", "BD")
+                    val res = tts?.setLanguage(bdLocale)
                     if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts?.setLanguage(Locale.US)
+                        val fallbackRes = tts?.setLanguage(Locale("bn", "IN"))
+                        if (fallbackRes == TextToSpeech.LANG_MISSING_DATA || fallbackRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            tts?.setLanguage(Locale.US)
+                        }
                     }
+                    tts?.setSpeechRate(0.98f)
+                    tts?.setPitch(1.0f)
                     ttsReady = true
                 }
             }
@@ -99,8 +114,8 @@ class GeminiLiveSessionManager(
     fun startLiveCall() {
         val apiKey = preferences.getApiKey()
         if (apiKey.isBlank()) {
-            _state.value = LiveSessionState.Error("Gemini API Key পাওয়া যায়নি। লগ ও সেটিংস ট্যাবে সেভ করুন।")
-            speakLocalTts("দয়া করে সেটিংস ট্যাবে Gemini API Key যোগ করুন।")
+            _state.value = LiveSessionState.Error("Gemini API Key পাওয়া যায়নি। সেটিংস ট্যাবে গিয়ে কী-টি সেভ করুন।")
+            speakLocalTts("অনুগ্রহ করে সেটিংস ট্যাবে গিয়ে Gemini API Key যোগ করুন।")
             return
         }
 
@@ -125,13 +140,14 @@ class GeminiLiveSessionManager(
 
         webSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                routeAudioToSpeakerIfNoHeadset()
                 sendSetupMessage(ws, normalizedModel, voiceName)
                 startAudioPlayback()
                 startMicStreaming(ws)
                 if (streamFrames) {
                     startScreenFrameStreaming(ws)
                 }
-                _state.value = LiveSessionState.Listening(0f, "Live Call চালু ($normalizedModel)")
+                _state.value = LiveSessionState.Listening(0f, "শুনছি, বলুন...")
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
@@ -145,7 +161,7 @@ class GeminiLiveSessionManager(
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 stopAudioIo()
                 val httpInfo = response?.code?.let { "HTTP $it: " }.orEmpty()
-                val msg = "$httpInfo${t.localizedMessage ?: "WebSocket connection failed"}"
+                val msg = "$httpInfo${t.localizedMessage ?: "WebSocket সংযোগ ব্যর্থ হয়েছে"}"
                 handleLiveModelFailure(apiKey, normalizedModel, voiceName, streamFrames, msg)
             }
 
@@ -186,15 +202,15 @@ class GeminiLiveSessionManager(
 
         if (!attemptedFallback && looksUnsupported && fallbackModel != failedModel) {
             attemptedFallback = true
-            _liveWarningBanner.value = "Live model '$failedModel' কাজ করেনি ($errorDetail) → '$fallbackModel'-এ সুইচ করা হচ্ছে।"
+            _liveWarningBanner.value = "লাইভ মডেল '$failedModel' কাজ করেনি ($errorDetail) — '$fallbackModel'-এ সুইচ করা হচ্ছে।"
             connectWebSocket(apiKey, fallbackModel, voiceName, streamFrames)
             return
         }
 
-        val banner = "Live model '$failedModel' ত্রুটি: $errorDetail — REST + TTS মোডে সুইচ করা হয়েছে।"
+        val banner = "লাইভ মডেল '$failedModel' ত্রুটি: $errorDetail — সাধারণ ভয়েস মোডে চালু আছে।"
         _liveWarningBanner.value = banner
         _state.value = LiveSessionState.Fallback(banner)
-        speakLocalTts("লাইভ মডেল সংযোগ পাওয়া যায়নি। ফলব্যাক মোড চালু আছে।")
+        speakLocalTts("লাইভ সংযোগে সমস্যা হয়েছে। সাধারণ ভয়েস মোডে কথা বলুন।")
     }
 
     fun stopLiveCall() {
@@ -207,6 +223,8 @@ class GeminiLiveSessionManager(
         stopAudioIo()
         runCatching { tts?.stop() }
         isModelSpeaking = false
+        turnHadAudioBytes = false
+        turnTranscriptBuilder.clear()
         _state.value = LiveSessionState.Idle
     }
 
@@ -226,6 +244,8 @@ class GeminiLiveSessionManager(
         val ws = webSocket
         if (ws != null && _state.value !is LiveSessionState.Fallback && _state.value !is LiveSessionState.Idle) {
             interruptPlayback()
+            turnHadAudioBytes = false
+            turnTranscriptBuilder.clear()
             val payload = JSONObject().apply {
                 put(
                     "clientContent",
@@ -248,11 +268,13 @@ class GeminiLiveSessionManager(
                 val reply = restClient.askFallbackVoiceReply(
                     apiKey = preferences.getApiKey(),
                     model = preferences.settings.value.plannerModel,
-                    userText = clean
+                    userText = clean,
+                    fallbackModel = preferences.settings.value.plannerFallbackModel
                 )
-                _lastTranscript.value = reply
-                _state.value = LiveSessionState.Speaking(reply, "ফলব্যাক ভয়েস উত্তর")
-                speakLocalTts(reply)
+                val cleanReply = stripMarkdownForSpeech(reply)
+                _lastTranscript.value = cleanReply
+                _state.value = LiveSessionState.Speaking(cleanReply, "উত্তর দিচ্ছি...")
+                speakLocalTts(cleanReply)
                 delay(1800L)
                 if (_state.value is LiveSessionState.Speaking) {
                     _state.value = LiveSessionState.Idle
@@ -262,11 +284,54 @@ class GeminiLiveSessionManager(
     }
 
     fun speakLocalTts(text: String) {
-        if (text.isBlank()) return
-        _lastTranscript.value = text
+        val spoken = stripMarkdownForSpeech(text)
+        if (spoken.isBlank()) return
+        routeAudioToSpeakerIfNoHeadset()
+        _lastTranscript.value = spoken
         if (ttsReady) {
             runCatching {
-                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "op_${System.currentTimeMillis()}")
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                tts?.setAudioAttributes(attrs)
+                tts?.setSpeechRate(0.98f)
+                tts?.setPitch(1.0f)
+                tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "op_${System.currentTimeMillis()}")
+            }
+        }
+    }
+
+    private fun stripMarkdownForSpeech(input: String): String {
+        return input
+            .replace(Regex("""```[\s\S]*?```"""), " ")
+            .replace(Regex("""[*#_`~>]+"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun routeAudioToSpeakerIfNoHeadset() {
+        val am = audioManager ?: return
+        runCatching {
+            val hasExternalAudio = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { d ->
+                    d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        d.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            (d.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                d.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                }
+            } else {
+                am.isWiredHeadsetOn || am.isBluetoothA2dpOn || am.isBluetoothScoOn
+            }
+
+            am.mode = AudioManager.MODE_NORMAL
+            if (!hasExternalAudio) {
+                am.isSpeakerphoneOn = true
             }
         }
     }
@@ -294,15 +359,14 @@ class GeminiLiveSessionManager(
                             )
                         }
                     )
+                    // Request clean spoken Bangla transcript separately from internal model thoughts.
+                    put("outputAudioTranscription", JSONObject())
                     put(
                         "systemInstruction",
                         JSONObject().put(
                             "parts",
                             JSONArray().put(
-                                JSONObject().put(
-                                    "text",
-                                    "You are AI Mobile Operator, a fast, polite Bangladeshi hands-free Android voice agent. Speak naturally in Bangla or Banglish. Never auto-send customer replies or bypass OTP/PIN/payment screens—always confirm with the user first. Use the provided tools when asked to control the screen, read/translate, manage clipboard, save orders, run playbooks, or stop."
-                                )
+                                JSONObject().put("text", GeminiRestClient.BANGLA_SYSTEM_INSTRUCTION)
                             )
                         )
                     )
@@ -343,14 +407,14 @@ class GeminiLiveSessionManager(
             put(
                 decl(
                     "translate_current_screen",
-                    "Scan and translate the active Android screen into Bangla.",
+                    "Scan and translate the active Android screen into natural Bangladeshi Bangla.",
                     JSONObject()
                 )
             )
             put(
                 decl(
                     "send_customer_reply",
-                    "Stage or send a user-confirmed Banglish reply to a customer chat notification.",
+                    "Stage or send a user-confirmed polite Bangla reply to a customer chat notification.",
                     JSONObject()
                         .put("messageId", JSONObject().put("type", "STRING"))
                         .put("replyText", JSONObject().put("type", "STRING"))
@@ -432,8 +496,21 @@ class GeminiLiveSessionManager(
             val serverContent = root.optJSONObject("serverContent") ?: return@runCatching
             if (serverContent.optBoolean("interrupted", false)) {
                 interruptPlayback()
-                _state.value = LiveSessionState.Listening(0.2f, "Barge-in: শুনছি...")
+                turnHadAudioBytes = false
+                turnTranscriptBuilder.clear()
+                _state.value = LiveSessionState.Listening(0.2f, "থামছি, বলুন...")
                 return@runCatching
+            }
+
+            // Capture clean spoken output transcription (separate from internal thoughts).
+            val outputTranscription = serverContent.optJSONObject("outputTranscription")
+                ?: serverContent.optJSONObject("outputAudioTranscription")
+            val spokenChunk = outputTranscription?.optString("text").orEmpty()
+            if (spokenChunk.isNotBlank()) {
+                turnTranscriptBuilder.append(spokenChunk)
+                val cleanText = stripMarkdownForSpeech(turnTranscriptBuilder.toString())
+                _lastTranscript.value = cleanText
+                _state.value = LiveSessionState.Speaking(cleanText, "বলছি...")
             }
 
             val modelTurn = serverContent.optJSONObject("modelTurn")
@@ -441,29 +518,45 @@ class GeminiLiveSessionManager(
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue
+                    // Ignore internal English reasoning / thought parts completely in UI & speech.
+                    if (part.optBoolean("thought", false)) continue
+
                     val text = part.optString("text")
-                    if (text.isNotBlank()) {
-                        _lastTranscript.value = text
-                        _state.value = LiveSessionState.Speaking(text, "বলছি...")
+                    if (text.isNotBlank() && spokenChunk.isBlank()) {
+                        turnTranscriptBuilder.append(text).append(' ')
+                        val cleanText = stripMarkdownForSpeech(turnTranscriptBuilder.toString())
+                        _lastTranscript.value = cleanText
+                        _state.value = LiveSessionState.Speaking(cleanText, "বলছি...")
                     }
                     val inlineData = part.optJSONObject("inlineData")
                     val mime = inlineData?.optString("mimeType").orEmpty()
                     val b64 = inlineData?.optString("data").orEmpty()
                     if (b64.isNotBlank() && mime.startsWith("audio/pcm")) {
                         val pcmBytes = Base64.decode(b64, Base64.DEFAULT)
-                        playPcm24k(pcmBytes)
+                        if (pcmBytes.isNotEmpty()) {
+                            turnHadAudioBytes = true
+                            playPcm24k(pcmBytes)
+                        }
                     }
                 }
             }
 
             if (serverContent.optBoolean("turnComplete", false)) {
+                val finalCleanText = stripMarkdownForSpeech(turnTranscriptBuilder.toString())
+                if (!turnHadAudioBytes && finalCleanText.isNotBlank()) {
+                    // Fallback: speak cleaned Bangla text aloud if the model returned text only.
+                    speakLocalTts(finalCleanText)
+                }
                 isModelSpeaking = false
+                turnHadAudioBytes = false
+                turnTranscriptBuilder.clear()
                 _state.value = LiveSessionState.Listening(0f, "শুনছি...")
             }
         }
     }
 
     private fun startAudioPlayback() {
+        routeAudioToSpeakerIfNoHeadset()
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
@@ -473,7 +566,7 @@ class GeminiLiveSessionManager(
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -484,18 +577,34 @@ class GeminiLiveSessionManager(
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf * 2, 8192))
+            .setBufferSizeInBytes(maxOf(minBuf * 2, 16384))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         runCatching { audioTrack?.play() }
     }
 
     private fun playPcm24k(pcmBytes: ByteArray) {
-        val track = audioTrack ?: return
+        val track = audioTrack ?: run {
+            startAudioPlayback()
+            audioTrack
+        } ?: return
         isModelSpeaking = true
         _state.value = LiveSessionState.Speaking(_lastTranscript.value, "বলছি...")
         runCatching {
-            track.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_NON_BLOCKING)
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                track.play()
+            }
+            var offset = 0
+            while (offset < pcmBytes.size) {
+                val written = track.write(
+                    pcmBytes,
+                    offset,
+                    pcmBytes.size - offset,
+                    AudioTrack.WRITE_BLOCKING
+                )
+                if (written <= 0) break
+                offset += written
+            }
         }
     }
 
@@ -533,9 +642,9 @@ class GeminiLiveSessionManager(
                 agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
             }
 
-            val buffer = ByteArray(3200) // ~100ms at 16kHz 16-bit mono
+            val buffer = ByteArray(3200) // ~100ms chunks at 16kHz 16-bit mono
             runCatching { recorder.startRecording() }.onFailure {
-                _state.value = LiveSessionState.Fallback("মাইক্রোফোন অনুমতি নেই বা ব্যস্ত আছে।")
+                _state.value = LiveSessionState.Fallback("মাইক্রোফোন অনুমতি নেই বা অন্য অ্যাপ ব্যবহার করছে।")
                 return@launch
             }
 
@@ -544,8 +653,7 @@ class GeminiLiveSessionManager(
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     val amp = computeAmplitude(buffer, read)
-                    // Local instant barge-in detector when user interrupts AI mid-sentence.
-                    if (isModelSpeaking && amp > 0.24f) {
+                    if (isModelSpeaking && amp > 0.28f) {
                         speechFrames++
                         if (speechFrames >= 2) {
                             interruptPlayback()
@@ -583,7 +691,7 @@ class GeminiLiveSessionManager(
         screenFrameJob?.cancel()
         screenFrameJob = scope.launch {
             while (isActive) {
-                delay(1800L) // ~0.55 fps low-bandwidth vision context
+                delay(1800L)
                 val svc = OperatorAccessibilityService.instance ?: continue
                 val frame = svc.captureSomFrame(hideOverlayBriefly = false)
                 val jpeg = frame.jpegBytes ?: continue

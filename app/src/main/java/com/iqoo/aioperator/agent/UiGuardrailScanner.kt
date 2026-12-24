@@ -3,6 +3,8 @@ package com.iqoo.aioperator.agent
 import com.iqoo.aioperator.data.SomAnnotatedFrame
 
 object UiGuardrailScanner {
+    private const val DEFAULT_SELF_PACKAGE = "com.iqoo.aioperator"
+
     private val SENSITIVE_PACKAGES = setOf(
         "com.bKash.customerapp",
         "com.konasl.nagad",
@@ -12,47 +14,46 @@ object UiGuardrailScanner {
         "com.sslwireless.upay"
     )
 
-    private val SENSITIVE_KEYWORDS = listOf(
-        "captcha",
-        "verify you are human",
-        "i'm not a robot",
-        "otp",
-        "one-time password",
-        "verification code",
-        "2-step verification",
-        "two-factor",
-        "enter pin",
-        "bkash pin",
-        "nagad pin",
-        "confirm payment",
-        "pay now",
-        "send money",
-        "cash out",
-        "delete account",
-        "permanently delete",
-        "bkash",
-        "nagad"
+    // Strict whole-word boundary regex so normal words (e.g. "forgot", "laptop", "footprint") never false-trigger.
+    private val SENSITIVE_WORD_REGEX = Regex(
+        pattern = """\b(otp|captcha|2fa|verification code|confirm payment|bkash pin|nagad pin)\b""",
+        option = RegexOption.IGNORE_CASE
     )
 
-    fun detectCheckpointReason(frame: SomAnnotatedFrame): String? {
+    fun isSelfPackage(activePackage: String, selfPackage: String = DEFAULT_SELF_PACKAGE): Boolean {
+        val pkg = activePackage.trim()
+        return pkg.isEmpty() || pkg == selfPackage || pkg == DEFAULT_SELF_PACKAGE || pkg == "com.example"
+    }
+
+    fun detectCheckpointReason(
+        frame: SomAnnotatedFrame,
+        selfPackage: String = DEFAULT_SELF_PACKAGE
+    ): String? {
+        // Never trigger Human-Checkpoint on our own app UI.
+        if (isSelfPackage(frame.activePackage, selfPackage)) {
+            return null
+        }
+
         if (frame.activePackage in SENSITIVE_PACKAGES) {
-            return "পেমেন্ট অ্যাপ (${frame.activePackage.substringAfterLast('.')}) শনাক্ত হয়েছে। নিরাপত্তার জন্য নিজে PIN বা পেমেন্ট সম্পন্ন করুন।"
+            val label = frame.activePackage.substringAfterLast('.')
+            return "পেমেন্ট অ্যাপ ($label) খোলা হয়েছে। নিরাপত্তার জন্য অনুগ্রহ করে নিজেই পিন বা পেমেন্ট সম্পন্ন করুন।"
         }
 
         if (frame.elements.any { it.password }) {
-            return "পাসওয়ার্ড/PIN ইনপুট ফিল্ড শনাক্ত হয়েছে। নিরাপত্তার জন্য নিজে লিখে Continue চাপুন।"
+            return "পাসওয়ার্ড বা পিন লেখার ঘর পাওয়া গেছে। নিরাপত্তার জন্য অনুগ্রহ করে নিজে লিখে এগিয়ে যান।"
         }
 
         val combined = buildString {
             frame.elements.forEach {
-                if (it.text.isNotBlank()) append(it.text.lowercase()).append(' ')
-                if (it.contentDescription.isNotBlank()) append(it.contentDescription.lowercase()).append(' ')
+                if (it.text.isNotBlank()) append(it.text).append(' ')
+                if (it.contentDescription.isNotBlank()) append(it.contentDescription).append(' ')
             }
         }
 
-        val hit = SENSITIVE_KEYWORDS.firstOrNull { combined.contains(it) }
-        if (hit != null) {
-            return "সুরক্ষিত স্ক্রিন ট্রিগার ('$hit') শনাক্ত হয়েছে। Human Check সম্পন্ন করে Continue চাপুন।"
+        val match = SENSITIVE_WORD_REGEX.find(combined)
+        if (match != null) {
+            val token = match.value
+            return "নিরাপত্তা যাচাইয়ের স্ক্রিন ('$token') পাওয়া গেছে। অনুগ্রহ করে নিজে যাচাই সম্পন্ন করে Continue চাপুন।"
         }
         return null
     }

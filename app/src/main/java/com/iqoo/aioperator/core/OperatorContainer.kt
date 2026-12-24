@@ -36,6 +36,7 @@ class OperatorContainer private constructor(context: Context) {
             database = database,
             preferences = preferences,
             restClient = restClient,
+            selfPackageName = appContext.packageName,
             onSpeakBangla = { text -> liveSessionManager.speakLocalTts(text) },
             onMergeAndPasteClipboard = {
                 val merged = clipboardTracker.mergeItemsSync(database.clipboardItems.value.take(5))
