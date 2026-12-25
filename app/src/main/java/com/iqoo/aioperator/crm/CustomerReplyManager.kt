@@ -14,6 +14,7 @@ import com.iqoo.aioperator.data.OperatorDatabase
 import com.iqoo.aioperator.data.OperatorPreferences
 import com.iqoo.aioperator.data.OperatorSettings
 import com.iqoo.aioperator.data.PendingCustomerMessage
+import com.iqoo.aioperator.memory.AgentMemoryRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +30,8 @@ class CustomerReplyManager(
     private val context: Context,
     private val database: OperatorDatabase,
     private val preferences: OperatorPreferences,
-    private val restClient: GeminiRestClient
+    private val restClient: GeminiRestClient,
+    private val memoryRepository: AgentMemoryRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bdPhoneRegex = Regex("""(?:\+?88)?(01[3-9]\d{8})""")
@@ -106,7 +108,8 @@ class CustomerReplyManager(
                     customerMessage = cleanText,
                     products = database.products.value,
                     ruleHint = matchedRule?.replyTemplate,
-                    fallbackModel = preferences.settings.value.plannerFallbackModel
+                    fallbackModel = preferences.settings.value.plannerFallbackModel,
+                    memoryInjection = memoryRepository.buildPromptInjectionBlock(cleanText)
                 )
                 updateDraft(msgId, aiDraft)
             }

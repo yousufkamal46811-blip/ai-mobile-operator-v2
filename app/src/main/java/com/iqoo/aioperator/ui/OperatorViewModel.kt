@@ -1,9 +1,12 @@
 package com.iqoo.aioperator.ui
 
 import android.app.Application
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.iqoo.aioperator.core.OperatorContainer
@@ -22,12 +25,16 @@ import com.iqoo.aioperator.data.SomAnnotatedFrame
 import com.iqoo.aioperator.data.VaultMacro
 import com.iqoo.aioperator.data.VisionOcrResult
 import com.iqoo.aioperator.data.WorkflowPlaybook
+import com.iqoo.aioperator.memory.AgentMemoryItem
+import com.iqoo.aioperator.memory.MemoryCategory
 import com.iqoo.aioperator.overlay.FloatingOrbService
+import com.iqoo.aioperator.security.ApiKeyEntry
 import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.security.ApiKeyPoolStats
 import com.iqoo.aioperator.security.VaultCrypto
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import com.iqoo.aioperator.util.PermissionHelper
+import com.iqoo.aioperator.voice.VoiceOperatorForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +57,11 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
 
     val liveState: StateFlow<LiveSessionState> = container.liveSessionManager.state
     val liveTranscript: StateFlow<String> = container.liveSessionManager.lastTranscript
+    val voiceState: StateFlow<LiveSessionState> = container.voiceEngine.state
+    val voiceTranscript: StateFlow<String> = container.voiceEngine.lastTranscript
+    val voicePartial: StateFlow<String> = container.voiceEngine.partialTranscript
+    val alwaysAwakeRunning: StateFlow<Boolean> = VoiceOperatorForegroundService.isRunning
+    val memories: StateFlow<List<AgentMemoryItem>> = container.memoryRepository.memories
     val agentState: StateFlow<AgentRunState> = container.taskRunner.state
     val pendingMessages: StateFlow<List<PendingCustomerMessage>> = container.customerReplyManager.pendingMessages
     val latestSomFrame: StateFlow<SomAnnotatedFrame?> = OperatorAccessibilityService.latestFrame
@@ -83,6 +95,7 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     val plannerModelWarning: StateFlow<String?> = container.restClient.lastModelWarning
     val liveModelWarning: StateFlow<String?> = container.liveSessionManager.liveWarningBanner
     val keyPoolStats: StateFlow<ApiKeyPoolStats> = container.keyPool.stats
+    val keyEntries: StateFlow<List<ApiKeyEntry>> = container.keyPool.keyEntries
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -99,17 +112,61 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         _toastMessage.value = msg
     }
 
-    // Live Call & Autonomous Goal
+    // Live Call, Always-Awake Voice & Autonomous Goal
     fun toggleLiveCall() {
-        if (liveState.value is LiveSessionState.Idle || liveState.value is LiveSessionState.Error) {
-            container.liveSessionManager.startLiveCall()
-        } else {
+        val activeHybrid = voiceState.value is LiveSessionState.Listening ||
+            voiceState.value is LiveSessionState.Speaking
+        val activeWs = liveState.value is LiveSessionState.Listening ||
+            liveState.value is LiveSessionState.Speaking ||
+            liveState.value is LiveSessionState.Connecting
+
+        if (activeHybrid || activeWs) {
+            container.voiceEngine.stopAll()
             container.liveSessionManager.stopLiveCall()
+            return
+        }
+
+        if (settings.value.useHybridVoiceMode) {
+            container.liveSessionManager.stopLiveCall()
+            container.voiceEngine.startActiveListening("জি বস, বলুন...")
+        } else {
+            container.voiceEngine.stopAll()
+            container.liveSessionManager.startLiveCall()
         }
     }
 
+    fun toggleAlwaysAwakeWakeWord() {
+        val ctx = getApplication<Application>()
+        if (VoiceOperatorForegroundService.isRunning.value) {
+            VoiceOperatorForegroundService.stop(ctx)
+            updateSettings { it.copy(alwaysAwakeEnabled = false) }
+            showNativeToast("সবসময় জাগ্রত ভয়েস লিসেনার বন্ধ করা হয়েছে।")
+        } else {
+            if (!PermissionHelper.snapshot(ctx).micEnabled) {
+                showNativeToast("প্রথমে Microphone অনুমতি দিন।")
+                return
+            }
+            VoiceOperatorForegroundService.startAlwaysAwake(ctx)
+            updateSettings { it.copy(alwaysAwakeEnabled = true) }
+            showNativeToast("'${settings.value.wakeWord}' ওয়েক-ওয়ার্ড লিসেনার চালু হয়েছে!")
+        }
+    }
+
+    fun runVoiceAndMicTest() {
+        val ctx = getApplication<Application>()
+        if (!PermissionHelper.snapshot(ctx).micEnabled) {
+            showNativeToast("প্রথমে Microphone অনুমতি দিন।")
+            return
+        }
+        container.voiceEngine.runVoiceAndMicTest()
+    }
+
     fun sendLiveText(text: String) {
-        container.liveSessionManager.sendUserText(text)
+        if (settings.value.useHybridVoiceMode) {
+            container.voiceEngine.processTextOrSpeechCommand(text, bypassWakeWord = true)
+        } else {
+            container.liveSessionManager.sendUserText(text)
+        }
     }
 
     fun startGoal(goal: String, maxSteps: Int? = null) {
@@ -126,7 +183,51 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     fun stopAll() {
         container.taskRunner.stopEverything("ইউজার Kill-Switch চেপেছেন।")
         container.liveSessionManager.stopLiveCall()
+        container.voiceEngine.stopAll()
+        VoiceOperatorForegroundService.stop(getApplication())
         _toastMessage.value = "সব অ্যাক্টিভ টাস্ক ও অডিও থামানো হয়েছে।"
+    }
+
+    // Training Brain Memory CRUD & Backup/Restore
+    fun addMemory(category: MemoryCategory, title: String, trigger: String, content: String) {
+        container.memoryRepository.addMemory(category, title, content, trigger)
+        showNativeToast("ট্রেইনিং মেমোরিতে স্থায়ীভাবে সেভ হয়েছে!")
+    }
+
+    fun updateMemory(item: AgentMemoryItem) {
+        container.memoryRepository.updateMemory(item)
+        showNativeToast("মেমোরি আপডেট হয়েছে (অন্য সব নিয়ম অক্ষত আছে)।")
+    }
+
+    fun toggleMemory(id: String, enabled: Boolean) {
+        container.memoryRepository.toggleMemory(id, enabled)
+    }
+
+    fun deleteMemory(id: String) {
+        container.memoryRepository.deleteMemory(id)
+        showNativeToast("মেমোরি মুছে ফেলা হয়েছে।")
+    }
+
+    fun teachNaturalCommand(rawText: String): Boolean {
+        val saved = container.memoryRepository.parseAndSaveTeachingCommand(rawText)
+        return if (saved != null) {
+            showNativeToast("জি বস, আমি এটি স্থায়ীভাবে মনে রাখলাম!")
+            true
+        } else {
+            container.memoryRepository.addMemory(
+                category = MemoryCategory.STANDING_RULE,
+                title = rawText.take(36),
+                content = rawText
+            )
+            showNativeToast("স্থায়ী নিয়ম হিসেবে মেমোরিতে যোগ করা হয়েছে!")
+            true
+        }
+    }
+
+    fun exportMemoriesJson(): String = container.memoryRepository.exportToJson()
+
+    fun importMemoriesJson(rawJson: String): Int {
+        return container.memoryRepository.importFromJson(rawJson, merge = true)
     }
 
     fun toggleFloatingHud() {
@@ -416,43 +517,91 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         container.liveSessionManager.clearLiveWarning()
     }
 
-    fun saveApiKeysBulk(rawBulkText: String, append: Boolean) {
+    private fun showNativeToast(message: String) {
+        Toast.makeText(getApplication<Application>(), message, Toast.LENGTH_SHORT).show()
+    }
+
+    fun saveApiKeysBulk(rawBulkText: String, append: Boolean = true): Boolean {
         val extracted = ApiKeyPoolManager.extractKeysFromBulkText(rawBulkText)
         if (extracted.isEmpty()) {
-            _toastMessage.value = "কোনো সঠিক AIzaSy... কী পাওয়া যায়নি।"
-            return
+            showNativeToast("কোনো সঠিক AIza... কী পাওয়া যায়নি।")
+            return false
         }
-        val addedCount = if (append) {
-            container.keyPool.appendKeys(extracted)
+        val existingKeys = container.preferences.getAllApiKeys()
+        val updated = if (append) {
+            (existingKeys + extracted).distinct()
         } else {
-            container.keyPool.replaceKeys(extracted)
-            extracted.size
+            extracted.distinct()
         }
-        val all = container.keyPool.getAllKeys()
-        container.preferences.saveApiKeyPool(all)
-        _toastMessage.value = if (append) {
-            "$addedCount টি নতুন কী যোগ হয়েছে (মোট: ${all.size} টি)।"
+        val addedCount = (updated.size - existingKeys.size).coerceAtLeast(0)
+        container.preferences.saveApiKeyPool(updated)
+        container.keyPool.setKeys(updated)
+        val msg = when {
+            !append -> "মোট ${updated.size} টি কী AES-GCM এনক্রিপ্ট করে সেভ হয়েছে।"
+            addedCount > 0 -> "যোগ হয়েছে! বর্তমান মোট কী: ${updated.size} টি"
+            else -> "এই কী-টি আগেই যোগ করা আছে"
+        }
+        showNativeToast(msg)
+        return true
+    }
+
+    fun appendKeysFromTextAndClipboard(currentText: String): Boolean {
+        val ctx = getApplication<Application>()
+        val combined = StringBuilder()
+        if (currentText.isNotBlank()) {
+            combined.append(currentText).append('\n')
+        }
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = cm?.primaryClip
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val itemText = clip.getItemAt(i)?.coerceToText(ctx)?.toString().orEmpty()
+                if (itemText.isNotBlank()) {
+                    combined.append(itemText).append('\n')
+                }
+            }
+        }
+        val extracted = ApiKeyPoolManager.extractKeysFromBulkText(combined.toString())
+        if (extracted.isEmpty()) {
+            showNativeToast("ক্লিপবোর্ড বা টেক্সট বক্সে কোনো সঠিক AIza... কী পাওয়া যায়নি।")
+            return false
+        }
+        val existingKeys = container.preferences.getAllApiKeys()
+        val updated = (existingKeys + extracted).distinct()
+        val addedCount = updated.size - existingKeys.size
+        container.preferences.saveApiKeyPool(updated)
+        container.keyPool.setKeys(updated)
+        val msg = if (addedCount > 0) {
+            "যোগ হয়েছে! বর্তমান মোট কী: ${updated.size} টি"
         } else {
-            "মোট ${all.size} টি কী AES-GCM এনক্রিপ্ট করে সেভ হয়েছে।"
+            "এই কী-টি আগেই যোগ করা আছে"
         }
+        showNativeToast(msg)
+        return true
+    }
+
+    fun removeApiKey(rawKey: String) {
+        val existingKeys = container.preferences.getAllApiKeys()
+        val updated = existingKeys.filterNot { it == rawKey.trim() }
+        container.preferences.saveApiKeyPool(updated)
+        container.keyPool.setKeys(updated)
+        showNativeToast("কী মুছে ফেলা হয়েছে। বর্তমান মোট: ${updated.size} টি")
     }
 
     fun clearAllApiKeys() {
         container.keyPool.clearAll()
         container.preferences.saveApiKeyPool(emptyList())
-        _toastMessage.value = "সব API Key মুছে ফেলা হয়েছে।"
+        showNativeToast("সব API Key মুছে ফেলা হয়েছে।")
     }
 
     fun resetKeyPoolHealth() {
         container.keyPool.resetCooldownsAndDead()
-        _toastMessage.value = "সব কী-এর কুলডাউন রিসেট করা হয়েছে।"
+        showNativeToast("সব কী-এর কুলডাউন রিসেট করা হয়েছে।")
     }
 
     fun saveApiKey(rawKey: String) {
-        if (rawKey.isBlank()) {
-            clearAllApiKeys()
-        } else {
-            saveApiKeysBulk(rawKey, append = false)
+        if (rawKey.isNotBlank()) {
+            saveApiKeysBulk(rawKey, append = true)
         }
     }
 

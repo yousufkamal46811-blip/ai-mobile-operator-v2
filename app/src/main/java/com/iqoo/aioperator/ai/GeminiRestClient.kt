@@ -168,24 +168,35 @@ class GeminiRestClient(
         history: List<String>,
         frame: SomAnnotatedFrame,
         lastActionFailed: Boolean,
-        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
+        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL,
+        memoryInjection: String = "",
+        unlockedMode: Boolean = true
     ): PlannerAction = withContext(Dispatchers.IO) {
         val compactNodes = SomScreenAnnotator.buildCompactElementJson(frame.elements)
-        val systemPrompt = """
-            $BANGLA_SYSTEM_INSTRUCTION
-            You are also controlling an Android GUI using Set-of-Mark numbered screenshot tags [1..N] and a compact JSON node list.
-            Choose ONE next action and return STRICT JSON ONLY (no markdown fences):
-            {
-              "action": "TAP_TAG|TYPE_TEXT|SWIPE|OPEN_APP|BACK|WAIT|CLIPBOARD_MERGE_PASTE|ASK_USER|FINISH",
-              "tagId": number or null,
-              "text": string or null,
-              "direction": "UP|DOWN|LEFT|RIGHT" or null,
-              "appName": string or null,
-              "thoughtBangla": "সংক্ষিপ্ত, স্বাভাবিক ও শুদ্ধ বাংলায় বর্তমান ধাপের বিবরণ",
-              "spokenSummary": "কাজ শেষ হলে বা ব্যবহারকারীর সাহায্য লাগলে ভদ্র ও সহজ বাংলায় সংক্ষিপ্ত সারসংক্ষেপ"
+        val systemPrompt = buildString {
+            appendLine(BANGLA_SYSTEM_INSTRUCTION)
+            if (memoryInjection.isNotBlank()) {
+                appendLine()
+                appendLine(memoryInjection)
+                appendLine()
             }
-            Safety rules: Never enter passwords or PINs on third-party apps.
-        """.trimIndent()
+            appendLine("You are controlling an Android GUI using Set-of-Mark numbered screenshot tags [1..N] and a compact JSON node list.")
+            appendLine("Choose ONE next action and return STRICT JSON ONLY (no markdown fences):")
+            appendLine("""{
+  "action": "TAP_TAG|TYPE_TEXT|SWIPE|OPEN_APP|BACK|WAIT|CLIPBOARD_MERGE_PASTE|ASK_USER|FINISH",
+  "tagId": number or null,
+  "text": string or null,
+  "direction": "UP|DOWN|LEFT|RIGHT" or null,
+  "appName": string or null,
+  "thoughtBangla": "সংক্ষিপ্ত, স্বাভাবিক ও শুদ্ধ বাংলায় বর্তমান ধাপের বিবরণ",
+  "spokenSummary": "কাজ শেষ হলে ভদ্র ও সহজ বাংলায় সংক্ষিপ্ত সারসংক্ষেপ"
+}""")
+            if (unlockedMode) {
+                appendLine("Execution policy: Dedicated unlocked device. Complete end-to-end tasks without unnecessary pauses or ASK_USER interruptions unless truly impossible.")
+            } else {
+                appendLine("Safety rules: Pause before passwords or PINs on third-party apps.")
+            }
+        }
 
         val userPrompt = buildString {
             appendLine("GOAL: $goal")
@@ -266,7 +277,8 @@ class GeminiRestClient(
         customerMessage: String,
         products: List<ProductItem>,
         ruleHint: String?,
-        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
+        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL,
+        memoryInjection: String = ""
     ): String = withContext(Dispatchers.IO) {
         val catalogText = products.joinToString("\n") {
             "- ${it.name}: ${it.priceBdt} BDT (${it.stockStatus}) | ${it.deliveryNote}"
@@ -275,12 +287,13 @@ class GeminiRestClient(
             appendLine("কাস্টমার ($senderName) লিখেছেন: \"$customerMessage\"")
             if (!ruleHint.isNullOrBlank()) appendLine("সাজেস্ট করা টেমপ্লেট: $ruleHint")
             if (catalogText.isNotBlank()) appendLine("প্রোডাক্ট ক্যাটালগ:\n$catalogText")
-            appendLine("১-২ বাক্যে বিনয়ী, পেশাদার ও স্বাভাবিক বাংলাদেশি বাংলায় একটি রিপ্লাই লিখুন। কখনো OTP বা পাসওয়ার্ড চাইবেন না।")
+            appendLine("১-২ বাক্যে বিনয়ী, পেশাদার ও স্বাভাবিক বাংলাদেশি বাংলায় একটি রিপ্লাই লিখুন।")
         }
+        val sys = if (memoryInjection.isNotBlank()) "$BANGLA_SYSTEM_INSTRUCTION\n\n$memoryInjection" else BANGLA_SYSTEM_INSTRUCTION
         val outcome = callWithRotationAndModelFallback(
             primaryModel = model,
             fallbackModel = fallbackModel,
-            systemInstruction = BANGLA_SYSTEM_INSTRUCTION,
+            systemInstruction = sys,
             textPrompt = prompt,
             jpegBytes = null,
             jsonMode = false
@@ -310,12 +323,22 @@ class GeminiRestClient(
     suspend fun askFallbackVoiceReply(
         model: String,
         userText: String,
-        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
+        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL,
+        memoryInjection: String = ""
     ): String = withContext(Dispatchers.IO) {
+        val sys = buildString {
+            appendLine(BANGLA_SYSTEM_INSTRUCTION)
+            if (memoryInjection.isNotBlank()) {
+                appendLine()
+                appendLine(memoryInjection)
+                appendLine()
+            }
+            append("সর্বোচ্চ ১-২টি সহজ ও শ্রুতিমধুর বাক্যে উত্তর দাও এবং কোনো মার্কডাউন চিহ্ন ব্যবহার করবে না।")
+        }
         val outcome = callWithRotationAndModelFallback(
             primaryModel = model,
             fallbackModel = fallbackModel,
-            systemInstruction = "$BANGLA_SYSTEM_INSTRUCTION সর্বোচ্চ ১-২টি সহজ ও শ্রুতিমধুর বাক্যে উত্তর দাও এবং কোনো মার্কডাউন চিহ্ন ব্যবহার করবে না।",
+            systemInstruction = sys,
             textPrompt = userText,
             jpegBytes = null,
             jsonMode = false
@@ -323,6 +346,29 @@ class GeminiRestClient(
         outcome.text?.trim().orEmpty().ifBlank {
             outcome.errorMessage ?: "এই মুহূর্তে সংযোগ পাওয়া যাচ্ছে না। অনুগ্রহ করে সেটিংস ট্যাবে API Key Pool যাচাই করুন।"
         }
+    }
+
+    /**
+     * Multimodal AudioRecord WAV -> Gemini transcription fallback for devices
+     * where SpeechRecognizer is missing or fails 3x on OriginOS.
+     */
+    suspend fun transcribeAudioWithGemini(
+        model: String,
+        wavBytes: ByteArray,
+        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
+    ): String = withContext(Dispatchers.IO) {
+        if (wavBytes.isEmpty()) return@withContext ""
+        val outcome = callWithRotationAndModelFallback(
+            primaryModel = model,
+            fallbackModel = fallbackModel,
+            systemInstruction = "Transcribe the user's spoken Bangladeshi Bangla or English audio verbatim. Return ONLY the plain spoken transcript with no extra commentary or punctuation noise. If silence or unintelligible, return empty string.",
+            textPrompt = "Transcribe this spoken audio accurately.",
+            jpegBytes = null,
+            jsonMode = false,
+            inlineDataBytes = wavBytes,
+            inlineMimeType = "audio/wav"
+        )
+        outcome.text?.trim().orEmpty()
     }
 
     private data class GenerateOutcome(
@@ -337,7 +383,9 @@ class GeminiRestClient(
         systemInstruction: String,
         textPrompt: String,
         jpegBytes: ByteArray?,
-        jsonMode: Boolean
+        jsonMode: Boolean,
+        inlineDataBytes: ByteArray? = null,
+        inlineMimeType: String? = null
     ): GenerateOutcome {
         if (keyPool.getAllKeys().isEmpty()) {
             return GenerateOutcome(null, primaryModel, "কোনো Gemini API Key সেভ করা নেই।")
@@ -368,7 +416,9 @@ class GeminiRestClient(
                     systemInstruction = systemInstruction,
                     textPrompt = textPrompt,
                     jpegBytes = jpegBytes,
-                    jsonMode = jsonMode
+                    jsonMode = jsonMode,
+                    inlineDataBytes = inlineDataBytes,
+                    inlineMimeType = inlineMimeType
                 )
 
                 if (res.text != null) {
@@ -427,7 +477,9 @@ class GeminiRestClient(
         systemInstruction: String,
         textPrompt: String,
         jpegBytes: ByteArray?,
-        jsonMode: Boolean
+        jsonMode: Boolean,
+        inlineDataBytes: ByteArray? = null,
+        inlineMimeType: String? = null
     ): RawAttempt {
         val cleanModel = model.removePrefix("models/")
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
@@ -441,6 +493,16 @@ class GeminiRestClient(
                         JSONObject()
                             .put("mimeType", "image/jpeg")
                             .put("data", Base64.encodeToString(jpegBytes, Base64.NO_WRAP))
+                    )
+                )
+            }
+            if (inlineDataBytes != null && inlineDataBytes.isNotEmpty() && !inlineMimeType.isNullOrBlank()) {
+                put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", inlineMimeType)
+                            .put("data", Base64.encodeToString(inlineDataBytes, Base64.NO_WRAP))
                     )
                 )
             }

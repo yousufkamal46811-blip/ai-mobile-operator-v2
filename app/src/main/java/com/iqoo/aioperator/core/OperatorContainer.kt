@@ -9,8 +9,10 @@ import com.iqoo.aioperator.crm.CustomerReplyManager
 import com.iqoo.aioperator.data.CustomerOrder
 import com.iqoo.aioperator.data.OperatorDatabase
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.memory.AgentMemoryRepository
 import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
+import com.iqoo.aioperator.voice.BulletproofBanglaVoiceEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -23,12 +25,15 @@ class OperatorContainer private constructor(context: Context) {
 
     val preferences = OperatorPreferences(appContext)
     val keyPool = ApiKeyPoolManager(preferences.getAllApiKeys())
+    val memoryRepository = AgentMemoryRepository(appContext)
     val database = OperatorDatabase.getInstance(appContext)
     val restClient = GeminiRestClient(keyPool)
     val clipboardTracker = MultiClipboardTracker(appContext, database, preferences, restClient)
-    val customerReplyManager = CustomerReplyManager(appContext, database, preferences, restClient)
+    val customerReplyManager = CustomerReplyManager(appContext, database, preferences, restClient, memoryRepository)
 
     lateinit var taskRunner: AutonomousTaskRunner
+        private set
+    lateinit var voiceEngine: BulletproofBanglaVoiceEngine
         private set
     lateinit var liveSessionManager: GeminiLiveSessionManager
         private set
@@ -40,11 +45,30 @@ class OperatorContainer private constructor(context: Context) {
             preferences = preferences,
             keyPool = keyPool,
             restClient = restClient,
-            onSpeakBangla = { text -> liveSessionManager.speakLocalTts(text) },
+            memoryRepository = memoryRepository,
+            onSpeakBangla = { text ->
+                if (preferences.settings.value.useHybridVoiceMode || voiceEngine.isAlwaysAwake.value) {
+                    voiceEngine.speakLoud(text)
+                } else {
+                    liveSessionManager.speakLocalTts(text)
+                }
+            },
             onMergeAndPasteClipboard = {
                 val merged = clipboardTracker.mergeItemsSync(database.clipboardItems.value.take(5))
                 if (merged.isNotBlank()) clipboardTracker.copyToSystemClipboard(merged, "Merged")
                 merged
+            }
+        )
+
+        voiceEngine = BulletproofBanglaVoiceEngine(
+            context = appContext,
+            preferences = preferences,
+            memoryRepository = memoryRepository,
+            restClient = restClient,
+            onStartTaskGoal = { goal -> taskRunner.startTask(goal) },
+            onEmergencyStop = { reason ->
+                taskRunner.stopEverything(reason)
+                liveSessionManager.stopLiveCall()
             }
         )
 
@@ -53,6 +77,7 @@ class OperatorContainer private constructor(context: Context) {
             preferences = preferences,
             keyPool = keyPool,
             restClient = restClient,
+            memoryRepository = memoryRepository,
             onStartTaskGoal = { goal -> taskRunner.startTask(goal) },
             onToolCall = ::handleLiveToolCall
         )

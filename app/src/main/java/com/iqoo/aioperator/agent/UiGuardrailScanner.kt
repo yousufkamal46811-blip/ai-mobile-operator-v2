@@ -38,7 +38,7 @@ object UiGuardrailScanner {
     fun detectCheckpointReason(
         frame: SomAnnotatedFrame,
         selfPackage: String = DEFAULT_SELF_PACKAGE,
-        checkpointEnabled: Boolean = true
+        checkpointEnabled: Boolean = false
     ): String? {
         if (!checkpointEnabled) return null
         if (isSelfOrSystemPackage(frame.activePackage, selfPackage)) return null

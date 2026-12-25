@@ -107,8 +107,12 @@ fun LiveAgentScreen(
     permissions: PermissionSnapshot,
     accessibilityConnected: Boolean,
     hudRunning: Boolean,
+    alwaysAwakeRunning: Boolean,
+    partialTranscript: String,
     playbooks: List<WorkflowPlaybook>,
     onToggleLiveCall: () -> Unit,
+    onToggleAlwaysAwake: () -> Unit,
+    onVoiceMicTest: () -> Unit,
     onSendLiveText: (String) -> Unit,
     onStartGoal: (String) -> Unit,
     onRunPlaybook: (WorkflowPlaybook) -> Unit,
@@ -308,6 +312,81 @@ fun LiveAgentScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Always-Awake Wake-Word & 1-Tap Voice/Mic Test Controls
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        if (!permissions.micEnabled) {
+                            val req = buildList {
+                                add(Manifest.permission.RECORD_AUDIO)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }.toTypedArray()
+                            micLauncher.launch(req)
+                        } else {
+                            onToggleAlwaysAwake()
+                        }
+                    },
+                    border = BorderStroke(1.dp, if (alwaysAwakeRunning) EmeraldReady else ObsidianBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("toggle_always_awake_button")
+                ) {
+                    Text(
+                        text = if (alwaysAwakeRunning) "🟢 '${settings.wakeWord}' জাগ্রত" else "🎙 '${settings.wakeWord}' চালু করুন",
+                        color = if (alwaysAwakeRunning) EmeraldReady else TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (!permissions.micEnabled) {
+                            val req = buildList {
+                                add(Manifest.permission.RECORD_AUDIO)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }.toTypedArray()
+                            micLauncher.launch(req)
+                        } else {
+                            onVoiceMicTest()
+                        }
+                    },
+                    border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("voice_mic_test_button")
+                ) {
+                    Text("🔊 ভয়েস ও মাইক টেস্ট", color = CyanAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        // Live Partial Transcript Indicator
+        if (partialTranscript.isNotBlank()) {
+            item {
+                ObsidianCard(
+                    containerColor = ObsidianSurfaceHigh,
+                    borderColor = CyanAccent.copy(alpha = 0.5f),
+                    contentPadding = PaddingValues(12.dp)
+                ) {
+                    Text(
+                        "🎙 শুনছি: $partialTranscript",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = CyanAccent
+                    )
                 }
             }
         }

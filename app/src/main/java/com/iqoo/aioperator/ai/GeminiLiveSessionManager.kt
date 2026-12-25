@@ -27,6 +27,7 @@ import com.iqoo.aioperator.agent.LocalActionRouter
 import com.iqoo.aioperator.agent.LocalRouteResult
 import com.iqoo.aioperator.data.LiveSessionState
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.memory.AgentMemoryRepository
 import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +58,7 @@ class GeminiLiveSessionManager(
     private val preferences: OperatorPreferences,
     private val keyPool: ApiKeyPoolManager,
     private val restClient: GeminiRestClient,
+    private val memoryRepository: AgentMemoryRepository,
     private val onStartTaskGoal: (String) -> Unit,
     private val onToolCall: (name: String, args: JSONObject) -> String
 ) {
@@ -358,8 +360,32 @@ class GeminiLiveSessionManager(
         _lastTranscript.value = "আপনি বলেছেন: $userSpeech"
         _state.value = LiveSessionState.Speaking("ভাবছি...", "উত্তর তৈরি করছি...")
         scope.launch {
-            // 1) Check instant local phone/app commands first (WhatsApp, Messenger, Back, Home, Scroll)
+            // 0) Priority: Trained custom workflows first
+            val wf = memoryRepository.findMatchingWorkflow(userSpeech)
+            if (wf != null) {
+                val msg = "জি বস, ট্রেইন্ড ওয়ার্কফ্লো '${wf.title}' চালাচ্ছি।"
+                _lastTranscript.value = msg
+                speakLocalTts(msg)
+                onStartTaskGoal(wf.content)
+                return@launch
+            }
+
+            // 1) Natural voice teaching command
+            val taught = memoryRepository.parseAndSaveTeachingCommand(userSpeech)
+            if (taught != null) {
+                val msg = "জি বস, আমি এটি স্থায়ীভাবে মনে রাখলাম।"
+                _lastTranscript.value = msg
+                speakLocalTts(msg)
+                return@launch
+            }
+
+            // 2) Instant local phone/app commands first
             when (val route = LocalActionRouter.tryHandleLocally(appContext, userSpeech)) {
+                is LocalRouteResult.EmergencyStop -> {
+                    _lastTranscript.value = route.spokenBangla
+                    speakLocalTts(route.spokenBangla)
+                    return@launch
+                }
                 is LocalRouteResult.Handled -> {
                     _lastTranscript.value = route.spokenBangla
                     _state.value = LiveSessionState.Speaking(route.spokenBangla, "বলছি...")
@@ -376,11 +402,12 @@ class GeminiLiveSessionManager(
                 LocalRouteResult.NotHandled -> Unit
             }
 
-            // 2) Answer via Gemini REST using the 150-key rotation pool!
+            // 3) Answer via Gemini REST using the rotation pool + trained memories!
             val reply = restClient.askFallbackVoiceReply(
                 model = preferences.settings.value.plannerModel,
                 userText = userSpeech,
-                fallbackModel = preferences.settings.value.plannerFallbackModel
+                fallbackModel = preferences.settings.value.plannerFallbackModel,
+                memoryInjection = memoryRepository.buildPromptInjectionBlock(userSpeech)
             )
             val cleanReply = stripMarkdownForSpeech(reply)
             _lastTranscript.value = cleanReply
@@ -545,12 +572,18 @@ class GeminiLiveSessionManager(
                         }
                     )
                     put("outputAudioTranscription", JSONObject())
+                    val memoryBlock = memoryRepository.buildPromptInjectionBlock()
+                    val fullSys = if (memoryBlock.isNotBlank()) {
+                        "${GeminiRestClient.BANGLA_SYSTEM_INSTRUCTION}\n\n$memoryBlock"
+                    } else {
+                        GeminiRestClient.BANGLA_SYSTEM_INSTRUCTION
+                    }
                     put(
                         "systemInstruction",
                         JSONObject().put(
                             "parts",
                             JSONArray().put(
-                                JSONObject().put("text", GeminiRestClient.BANGLA_SYSTEM_INSTRUCTION)
+                                JSONObject().put("text", fullSys)
                             )
                         )
                     )

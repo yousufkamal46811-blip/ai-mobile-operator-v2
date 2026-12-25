@@ -45,12 +45,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.iqoo.aioperator.data.AuditLogEntry
 import com.iqoo.aioperator.data.FetchedModelsResult
 import com.iqoo.aioperator.data.OperatorSettings
+import com.iqoo.aioperator.security.ApiKeyEntry
+import com.iqoo.aioperator.security.ApiKeyHealthState
 import com.iqoo.aioperator.security.ApiKeyPoolStats
 import com.iqoo.aioperator.ui.theme.AmberWarn
 import com.iqoo.aioperator.ui.theme.CrimsonStop
@@ -72,19 +74,21 @@ import java.util.Locale
 fun LogsSettingsScreen(
     settings: OperatorSettings,
     keyPoolStats: ApiKeyPoolStats,
+    keyEntries: List<ApiKeyEntry>,
     auditLogs: List<AuditLogEntry>,
     fetchedModels: FetchedModelsResult?,
     modelsLoading: Boolean,
     modelWarningBanner: String?,
     onFetchLiveModels: () -> Unit,
     onDismissWarning: () -> Unit,
-    onSaveKeysBulk: (String, Boolean) -> Unit,
+    onAddKeysAppend: (String) -> Boolean,
+    onBulkPasteAppend: (String) -> Boolean,
+    onRemoveKey: (String) -> Unit,
     onClearAllKeys: () -> Unit,
     onResetKeyHealth: () -> Unit,
     onUpdateSettings: ((OperatorSettings) -> OperatorSettings) -> Unit,
     onClearLogs: () -> Unit
 ) {
-    val clipboardManager = LocalClipboardManager.current
     var bulkKeyInput by remember { mutableStateOf("") }
     var customPlannerInput by remember { mutableStateOf(settings.plannerModel) }
     var customLiveInput by remember { mutableStateOf(settings.liveModel) }
@@ -186,45 +190,46 @@ fun LogsSettingsScreen(
                 )
 
                 Spacer(Modifier.height(8.dp))
-                OutlinedButton(
+                Button(
                     onClick = {
-                        val pasted = clipboardManager.getText()?.text.orEmpty()
-                        if (pasted.isNotBlank()) {
-                            bulkKeyInput = pasted
-                            onSaveKeysBulk(pasted, true)
+                        if (onAddKeysAppend(bulkKeyInput)) {
                             bulkKeyInput = ""
                         }
                     },
+                    enabled = bulkKeyInput.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = ObsidianBg),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
-                        .testTag("bulk_paste_append_button")
-                ) {
-                    Icon(Icons.Default.ContentPaste, contentDescription = null, tint = CyanAccent, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("📋 বাল্ক পেস্ট ও যোগ করুন (Append Keys)", color = CyanAccent)
-                }
+                        .testTag("save_api_key_button")
+                ) { Text("➕ কী যোগ ও সেভ করুন (Add Key)") }
 
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
                         onClick = {
-                            onSaveKeysBulk(bulkKeyInput, false)
-                            bulkKeyInput = ""
+                            if (onBulkPasteAppend(bulkKeyInput)) {
+                                bulkKeyInput = ""
+                            }
                         },
-                        enabled = bulkKeyInput.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = ObsidianBg),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
-                            .testTag("save_api_key_button")
-                    ) { Text("💾 এনক্রিপ্ট ও সেভ") }
+                            .testTag("bulk_paste_append_button")
+                    ) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = null, tint = CyanAccent, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("📋 বাল্ক পেস্ট ও যোগ করুন", color = CyanAccent, maxLines = 1)
+                    }
                     OutlinedButton(
                         onClick = onClearAllKeys,
                         modifier = Modifier
                             .height(48.dp)
                             .testTag("clear_all_keys_button")
-                    ) { Text("🗑️ সব মুছুন", color = CrimsonStop) }
+                    ) { Text("🗑️ সব মুছুন", color = CrimsonStop, maxLines = 1) }
                 }
 
                 if (keyPoolStats.cooldown > 0 || keyPoolStats.dead > 0) {
@@ -232,8 +237,69 @@ fun LogsSettingsScreen(
                         Text("🔄 কুলডাউন ও অকার্যকর কী রিসেট করুন", color = CyanAccent)
                     }
                 }
+            }
+        }
 
-                Spacer(Modifier.height(8.dp))
+        // Live Masked Saved Keys List directly below the buttons (recycled for 500+ keys)
+        if (keyEntries.isNotEmpty()) {
+            item {
+                Text(
+                    text = "সংরক্ষিত কী তালিকা (${keyEntries.size} টি)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary
+                )
+            }
+            items(keyEntries, key = { it.rawKey }) { entry ->
+                val stateColor = when (entry.state) {
+                    ApiKeyHealthState.READY -> EmeraldReady
+                    ApiKeyHealthState.COOLDOWN -> AmberWarn
+                    ApiKeyHealthState.DEAD -> CrimsonStop
+                }
+                val stateLabel = when (entry.state) {
+                    ApiKeyHealthState.READY -> "Ready"
+                    ApiKeyHealthState.COOLDOWN -> "429"
+                    ApiKeyHealthState.DEAD -> "Dead"
+                }
+                ObsidianCard(
+                    containerColor = ObsidianSurfaceHigh,
+                    borderColor = stateColor.copy(alpha = 0.35f),
+                    contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("saved_key_row_${entry.number}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "#${entry.number} ${entry.maskedKey}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = TextPrimary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            StatusPill(label = stateLabel, accent = stateColor)
+                        }
+                        TextButton(
+                            onClick = { onRemoveKey(entry.rawKey) },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("remove_key_button_${entry.number}")
+                        ) {
+                            Text("মুছুন (✕)", style = MaterialTheme.typography.labelSmall, color = CrimsonStop)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fetch Live Models Card
+        item {
+            ObsidianCard {
                 OutlinedButton(
                     onClick = onFetchLiveModels,
                     enabled = !modelsLoading,
@@ -298,13 +364,43 @@ fun LogsSettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("নিরাপত্তা পজ গার্ড (Human Checkpoint)", style = MaterialTheme.typography.bodyMedium)
-                        Text("শুধুমাত্র থার্ড-পার্টি অ্যাপের পাসওয়ার্ড/PIN ইনপুট ঘরে পজ হবে", style = MaterialTheme.typography.bodySmall)
+                        Text("ডিফল্ট OFF — পূর্ণ আনলকড অটোনোমাস এক্সিকিউশন চালু", style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(
                         checked = settings.safetyCheckpointEnabled,
                         onCheckedChange = { checked -> onUpdateSettings { it.copy(safetyCheckpointEnabled = checked) } },
                         modifier = Modifier.testTag("toggle_safety_checkpoint")
                     )
+                }
+                Spacer(Modifier.height(10.dp))
+                var wakeInput by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = wakeInput,
+                        onValueChange = { wakeInput = it },
+                        label = { Text("Wake-Word (যেমন: জিনি / হেই জিনি / অপারেটর)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("wake_word_input")
+                    )
+                    Button(
+                        onClick = {
+                            if (wakeInput.isNotBlank()) {
+                                onUpdateSettings { it.copy(wakeWord = wakeInput.trim()) }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = ObsidianBg),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("save_wake_word_button")
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = "Save wake word", modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }
@@ -474,9 +570,9 @@ fun LogsSettingsScreen(
             ObsidianCard {
                 Text("Max Steps Limit: ${settings.maxSteps}", style = MaterialTheme.typography.titleSmall)
                 Slider(
-                    value = settings.maxSteps.toFloat(),
+                    value = settings.maxSteps.toFloat().coerceIn(3f, 50f),
                     onValueChange = { v -> onUpdateSettings { it.copy(maxSteps = v.toInt()) } },
-                    valueRange = 3f..30f,
+                    valueRange = 3f..50f,
                     colors = SliderDefaults.colors(thumbColor = CyanAccent, activeTrackColor = CyanAccent)
                 )
                 Row(

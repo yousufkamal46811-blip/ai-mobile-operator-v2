@@ -6,6 +6,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
+enum class ApiKeyHealthState { READY, COOLDOWN, DEAD }
+
+data class ApiKeyEntry(
+    val number: Int,
+    val rawKey: String,
+    val maskedKey: String,
+    val state: ApiKeyHealthState
+)
+
 data class ApiKeyPoolStats(
     val total: Int = 0,
     val ready: Int = 0,
@@ -14,10 +23,8 @@ data class ApiKeyPoolStats(
 )
 
 class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
-    private enum class KeyState { READY, COOLDOWN, DEAD }
-
     private data class KeyMeta(
-        val state: KeyState = KeyState.READY,
+        val state: ApiKeyHealthState = ApiKeyHealthState.READY,
         val cooldownUntilMs: Long = 0L
     )
 
@@ -29,8 +36,28 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
     private val _stats = MutableStateFlow(ApiKeyPoolStats())
     val stats: StateFlow<ApiKeyPoolStats> = _stats.asStateFlow()
 
+    private val _keyEntries = MutableStateFlow<List<ApiKeyEntry>>(emptyList())
+    val keyEntries: StateFlow<List<ApiKeyEntry>> = _keyEntries.asStateFlow()
+
     init {
         replaceKeys(initialKeys)
+    }
+
+    /**
+     * Replaces the pool ordering/membership while preserving existing health state
+     * for keys that remain in the pool.
+     */
+    fun setKeys(keys: List<String>) {
+        synchronized(lock) {
+            val cleaned = keys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val prevMeta = HashMap(metaMap)
+            orderedKeys = cleaned
+            metaMap.clear()
+            cleaned.forEach { key ->
+                metaMap[key] = prevMeta[key] ?: KeyMeta(ApiKeyHealthState.READY, 0L)
+            }
+            recomputeStatsLocked()
+        }
     }
 
     fun replaceKeys(keys: List<String>) {
@@ -38,7 +65,7 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
             val cleaned = keys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             orderedKeys = cleaned
             metaMap.clear()
-            cleaned.forEach { metaMap[it] = KeyMeta(KeyState.READY, 0L) }
+            cleaned.forEach { metaMap[it] = KeyMeta(ApiKeyHealthState.READY, 0L) }
             recomputeStatsLocked()
         }
     }
@@ -51,13 +78,24 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
             keys.map { it.trim() }.filter { it.isNotEmpty() }.forEach { key ->
                 if (currentSet.add(key)) {
                     next.add(key)
-                    metaMap[key] = KeyMeta(KeyState.READY, 0L)
+                    metaMap[key] = KeyMeta(ApiKeyHealthState.READY, 0L)
                     added++
                 }
             }
             orderedKeys = next
             recomputeStatsLocked()
             return added
+        }
+    }
+
+    fun removeKey(key: String): Boolean {
+        synchronized(lock) {
+            val trimmed = key.trim()
+            if (trimmed !in orderedKeys) return false
+            orderedKeys = orderedKeys.filterNot { it == trimmed }
+            metaMap.remove(trimmed)
+            recomputeStatsLocked()
+            return true
         }
     }
 
@@ -73,7 +111,7 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
 
     fun resetCooldownsAndDead() {
         synchronized(lock) {
-            orderedKeys.forEach { metaMap[it] = KeyMeta(KeyState.READY, 0L) }
+            orderedKeys.forEach { metaMap[it] = KeyMeta(ApiKeyHealthState.READY, 0L) }
             recomputeStatsLocked()
         }
     }
@@ -92,7 +130,7 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
                 val key = orderedKeys[(startIdx + offset) % size]
                 if (key in exclude) continue
                 val meta = metaMap[key] ?: KeyMeta()
-                if (meta.state == KeyState.READY) {
+                if (meta.state == ApiKeyHealthState.READY) {
                     return key
                 }
             }
@@ -102,7 +140,7 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
                 .filter { it !in exclude }
                 .mapNotNull { k ->
                     val m = metaMap[k]
-                    if (m != null && m.state == KeyState.COOLDOWN) k to m.cooldownUntilMs else null
+                    if (m != null && m.state == ApiKeyHealthState.COOLDOWN) k to m.cooldownUntilMs else null
                 }
                 .minByOrNull { it.second }
                 ?.first
@@ -114,7 +152,7 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
     fun reportRateLimit(key: String, cooldownMs: Long = DEFAULT_COOLDOWN_MS) {
         synchronized(lock) {
             if (!metaMap.containsKey(key)) return
-            metaMap[key] = KeyMeta(KeyState.COOLDOWN, System.currentTimeMillis() + cooldownMs)
+            metaMap[key] = KeyMeta(ApiKeyHealthState.COOLDOWN, System.currentTimeMillis() + cooldownMs)
             recomputeStatsLocked()
         }
     }
@@ -122,7 +160,7 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
     fun reportInvalidKey(key: String) {
         synchronized(lock) {
             if (!metaMap.containsKey(key)) return
-            metaMap[key] = KeyMeta(KeyState.DEAD, Long.MAX_VALUE)
+            metaMap[key] = KeyMeta(ApiKeyHealthState.DEAD, Long.MAX_VALUE)
             recomputeStatsLocked()
         }
     }
@@ -131,8 +169,8 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
         synchronized(lock) {
             if (!metaMap.containsKey(key)) return
             val existing = metaMap[key]
-            if (existing == null || existing.state != KeyState.READY) {
-                metaMap[key] = KeyMeta(KeyState.READY, 0L)
+            if (existing == null || existing.state != ApiKeyHealthState.READY) {
+                metaMap[key] = KeyMeta(ApiKeyHealthState.READY, 0L)
                 recomputeStatsLocked()
             }
         }
@@ -148,8 +186,8 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
     private fun releaseExpiredCooldownsLocked(now: Long) {
         orderedKeys.forEach { key ->
             val m = metaMap[key]
-            if (m != null && m.state == KeyState.COOLDOWN && now >= m.cooldownUntilMs) {
-                metaMap[key] = KeyMeta(KeyState.READY, 0L)
+            if (m != null && m.state == ApiKeyHealthState.COOLDOWN && now >= m.cooldownUntilMs) {
+                metaMap[key] = KeyMeta(ApiKeyHealthState.READY, 0L)
             }
         }
     }
@@ -159,13 +197,31 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
         var cooldown = 0
         var dead = 0
         val now = System.currentTimeMillis()
-        orderedKeys.forEach { key ->
+        val entries = ArrayList<ApiKeyEntry>(orderedKeys.size)
+        orderedKeys.forEachIndexed { idx, key ->
             val m = metaMap[key] ?: KeyMeta()
-            when {
-                m.state == KeyState.DEAD -> dead++
-                m.state == KeyState.COOLDOWN && now < m.cooldownUntilMs -> cooldown++
-                else -> ready++
+            val effectiveState = when {
+                m.state == ApiKeyHealthState.DEAD -> {
+                    dead++
+                    ApiKeyHealthState.DEAD
+                }
+                m.state == ApiKeyHealthState.COOLDOWN && now < m.cooldownUntilMs -> {
+                    cooldown++
+                    ApiKeyHealthState.COOLDOWN
+                }
+                else -> {
+                    ready++
+                    ApiKeyHealthState.READY
+                }
             }
+            entries.add(
+                ApiKeyEntry(
+                    number = idx + 1,
+                    rawKey = key,
+                    maskedKey = maskKey(key),
+                    state = effectiveState
+                )
+            )
         }
         _stats.value = ApiKeyPoolStats(
             total = orderedKeys.size,
@@ -173,24 +229,43 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
             cooldown = cooldown,
             dead = dead
         )
+        _keyEntries.value = entries
     }
 
     companion object {
         const val DEFAULT_COOLDOWN_MS = 60_000L
-        private val GEMINI_KEY_REGEX = Regex("""AIzaSy[A-Za-z0-9_-]{33}""")
+        // Matches tokens starting with AIza with total length 25..64 (covers AIza[A-Za-z0-9_-]{25,60} and shorter 25+ char keys)
+        private val GEMINI_KEY_REGEX = Regex("""AIza[A-Za-z0-9_-]{21,60}""")
+
+        fun maskKey(key: String): String {
+            val clean = key.trim()
+            return if (clean.length > 10) {
+                "${clean.take(6)}...${clean.takeLast(4)}"
+            } else {
+                "${clean.take(4)}..."
+            }
+        }
 
         fun extractKeysFromBulkText(rawText: String): List<String> {
-            val regexMatches = GEMINI_KEY_REGEX.findAll(rawText).map { it.value }.toList()
-            if (regexMatches.isNotEmpty()) {
-                return regexMatches.distinct()
+            val normalized = rawText
+                .replace("\"", " ")
+                .replace("'", " ")
+                .replace("`", " ")
+                .replace(",", " ")
+                .replace(";", " ")
+                .trim()
+            if (normalized.isEmpty()) return emptyList()
+            val results = mutableListOf<String>()
+            // Split even back-to-back pasted tokens using positive lookahead (?=AIza)
+            normalized.split(Regex("""(?=AIza)""")).forEach { segment ->
+                GEMINI_KEY_REGEX.findAll(segment).forEach { match ->
+                    val token = match.value.trim()
+                    if (token.length in 25..64) {
+                        results.add(token)
+                    }
+                }
             }
-            // Allow single custom/test key if user didn't match standard AIzaSy length strictly
-            val single = rawText.trim()
-            return if (single.length >= 20 && !single.contains('\n') && !single.contains(' ')) {
-                listOf(single)
-            } else {
-                emptyList()
-            }
+            return results.distinct()
         }
     }
 }

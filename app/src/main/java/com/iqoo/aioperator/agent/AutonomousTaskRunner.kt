@@ -6,6 +6,7 @@ import com.iqoo.aioperator.data.AgentRunState
 import com.iqoo.aioperator.data.AuditLogEntry
 import com.iqoo.aioperator.data.OperatorDatabase
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.memory.AgentMemoryRepository
 import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import kotlinx.coroutines.CompletableDeferred
@@ -25,6 +26,7 @@ class AutonomousTaskRunner(
     private val preferences: OperatorPreferences,
     private val keyPool: ApiKeyPoolManager,
     private val restClient: GeminiRestClient,
+    private val memoryRepository: AgentMemoryRepository,
     private val onSpeakBangla: (String) -> Unit,
     private val onMergeAndPasteClipboard: () -> String
 ) {
@@ -43,17 +45,42 @@ class AutonomousTaskRunner(
         if (cleanGoal.isEmpty()) return
 
         stopEverything("নতুন টাস্ক শুরু হচ্ছে...")
-        val maxSteps = (maxStepsOverride ?: preferences.settings.value.maxSteps).coerceIn(3, 30)
+        val maxSteps = (maxStepsOverride ?: preferences.settings.value.maxSteps).coerceIn(3, 50)
 
         currentJob = scope.launch {
-            // 0) Try instant zero-latency local command / app launch FIRST (never blocked by checkpoints!)
-            when (val local = LocalActionRouter.tryHandleLocally(context, cleanGoal)) {
+            // Priority 0: Check user-trained custom workflows FIRST!
+            val matchedWorkflow = memoryRepository.findMatchingWorkflow(cleanGoal)
+            val effectiveGoal = if (matchedWorkflow != null) {
+                onSpeakBangla("জি বস, ট্রেইন্ড ওয়ার্কফ্লো '${matchedWorkflow.title}' চালাচ্ছি।")
+                matchedWorkflow.content
+            } else {
+                cleanGoal
+            }
+
+            // Priority 1: Check natural teaching / correction command
+            if (matchedWorkflow == null) {
+                val taught = memoryRepository.parseAndSaveTeachingCommand(cleanGoal)
+                if (taught != null) {
+                    val confirm = "জি বস, আমি এটি স্থায়ীভাবে মনে রাখলাম: ${taught.title}।"
+                    _state.value = AgentRunState.Completed(cleanGoal, confirm)
+                    onSpeakBangla(confirm)
+                    return@launch
+                }
+            }
+
+            // Priority 2: Instant zero-latency local command / app launch
+            when (val local = LocalActionRouter.tryHandleLocally(context, effectiveGoal)) {
+                is LocalRouteResult.EmergencyStop -> {
+                    _state.value = AgentRunState.Stopped(local.spokenBangla)
+                    onSpeakBangla(local.spokenBangla)
+                    return@launch
+                }
                 is LocalRouteResult.Handled -> {
-                    _state.value = AgentRunState.Completed(cleanGoal, local.spokenBangla)
+                    _state.value = AgentRunState.Completed(effectiveGoal, local.spokenBangla)
                     onSpeakBangla(local.spokenBangla)
                     database.appendAuditLog(
                         AuditLogEntry(
-                            taskGoal = cleanGoal,
+                            taskGoal = effectiveGoal,
                             stepIndex = 0,
                             actionType = "LOCAL_ACTION",
                             targetSummary = local.spokenBangla,
@@ -64,7 +91,7 @@ class AutonomousTaskRunner(
                 }
                 is LocalRouteResult.LaunchedAndContinue -> {
                     _state.value = AgentRunState.Running(
-                        goal = cleanGoal,
+                        goal = effectiveGoal,
                         step = 0,
                         maxSteps = maxSteps,
                         thought = local.spokenBangla
@@ -100,6 +127,7 @@ class AutonomousTaskRunner(
             }
 
             val model = preferences.settings.value.plannerModel
+            val memoryInjection = memoryRepository.buildPromptInjectionBlock(effectiveGoal)
             val history = mutableListOf<String>()
             var lastHash = 0
             var stuckCount = 0
@@ -108,24 +136,26 @@ class AutonomousTaskRunner(
             for (step in 1..maxSteps) {
                 // 1) Observe
                 _state.value = AgentRunState.Running(
-                    goal = cleanGoal,
+                    goal = effectiveGoal,
                     step = step,
                     maxSteps = maxSteps,
                     thought = "ধাপ $step/$maxSteps: স্ক্রিন স্ক্যান করছি..."
                 )
                 val frame = service.captureSomFrame(hideOverlayBriefly = true)
 
-                // 2) Guardrail Human-Checkpoint check (respects Settings toggle + 90s snooze + third-party edit fields only!)
+                // 2) Checkpoint check ONLY when user explicitly enabled safetyCheckpointEnabled (default = false / unlocked!)
                 val now = System.currentTimeMillis()
                 val checkEnabled = preferences.settings.value.safetyCheckpointEnabled && now >= checkpointSnoozeUntilMs
-                val trigger = UiGuardrailScanner.detectCheckpointReason(
-                    frame = frame,
-                    selfPackage = context.packageName,
-                    checkpointEnabled = checkEnabled
-                )
+                val trigger = if (checkEnabled) {
+                    UiGuardrailScanner.detectCheckpointReason(
+                        frame = frame,
+                        selfPackage = context.packageName,
+                        checkpointEnabled = true
+                    )
+                } else null
                 if (trigger != null) {
                     _state.value = AgentRunState.PausedForHuman(
-                        goal = cleanGoal,
+                        goal = effectiveGoal,
                         step = step,
                         maxSteps = maxSteps,
                         triggerReason = trigger
@@ -133,7 +163,7 @@ class AutonomousTaskRunner(
                     onSpeakBangla("একটু থামুন। $trigger")
                     database.appendAuditLog(
                         AuditLogEntry(
-                            taskGoal = cleanGoal,
+                            taskGoal = effectiveGoal,
                             stepIndex = step,
                             actionType = "HUMAN_CHECKPOINT",
                             targetSummary = trigger.take(120),
@@ -153,22 +183,24 @@ class AutonomousTaskRunner(
                     continue
                 }
 
-                // 3) Think (uses ApiKeyPoolManager round-robin with 6x auto-retry!)
+                // 3) Think (uses ApiKeyPoolManager round-robin + Training Brain memory injection!)
                 _state.value = AgentRunState.Running(
-                    goal = cleanGoal,
+                    goal = effectiveGoal,
                     step = step,
                     maxSteps = maxSteps,
                     thought = "ধাপ $step/$maxSteps: পরবর্তী অ্যাকশন পরিকল্পনা করছি..."
                 )
                 val action = restClient.planNextAction(
                     model = model,
-                    goal = cleanGoal,
+                    goal = effectiveGoal,
                     stepIndex = step,
                     maxSteps = maxSteps,
                     history = history,
                     frame = frame,
                     lastActionFailed = lastActionFailed,
-                    fallbackModel = preferences.settings.value.plannerFallbackModel
+                    fallbackModel = preferences.settings.value.plannerFallbackModel,
+                    memoryInjection = memoryInjection,
+                    unlockedMode = !preferences.settings.value.safetyCheckpointEnabled
                 )
 
                 val summaryDesc = "${action.action} tag=${action.tagId ?: "-"} ${action.text ?: action.appName ?: action.direction ?: ""}".trim()
@@ -192,8 +224,13 @@ class AutonomousTaskRunner(
 
                 if (action.action == "ASK_USER") {
                     val askText = action.spokenSummary.ifBlank { action.thoughtBangla }
+                    if (!preferences.settings.value.safetyCheckpointEnabled) {
+                        _state.value = AgentRunState.Completed(effectiveGoal, askText)
+                        onSpeakBangla(askText)
+                        return@launch
+                    }
                     _state.value = AgentRunState.PausedForHuman(
-                        goal = cleanGoal,
+                        goal = effectiveGoal,
                         step = step,
                         maxSteps = maxSteps,
                         triggerReason = askText
@@ -261,17 +298,23 @@ class AutonomousTaskRunner(
                 stuckCount = if (noChange) stuckCount + 1 else 0
 
                 if (stuckCount >= 3) {
-                    val stuckMsg = "স্ক্রিনে কোনো পরিবর্তন হচ্ছে না। অনুগ্রহ করে একটু সাহায্য করে Continue চাপুন।"
-                    _state.value = AgentRunState.PausedForHuman(cleanGoal, step, maxSteps, stuckMsg)
-                    onSpeakBangla(stuckMsg)
-                    val gate = CompletableDeferred<Boolean>()
-                    checkpointGate = gate
-                    if (!gate.await()) {
-                        _state.value = AgentRunState.Stopped("লুপ শনাক্ত হওয়ায় থামানো হয়েছে।")
-                        return@launch
+                    if (!preferences.settings.value.safetyCheckpointEnabled) {
+                        // In unlocked autonomous mode, auto-recover with swipe/scroll instead of blocking for human Continue
+                        service.swipeScreen(if (step % 2 == 0) "UP" else "DOWN")
+                        stuckCount = 0
+                    } else {
+                        val stuckMsg = "স্ক্রিনে কোনো পরিবর্তন হচ্ছে না। অনুগ্রহ করে একটু সাহায্য করে Continue চাপুন।"
+                        _state.value = AgentRunState.PausedForHuman(effectiveGoal, step, maxSteps, stuckMsg)
+                        onSpeakBangla(stuckMsg)
+                        val gate = CompletableDeferred<Boolean>()
+                        checkpointGate = gate
+                        if (!gate.await()) {
+                            _state.value = AgentRunState.Stopped("লুপ শনাক্ত হওয়ায় থামানো হয়েছে।")
+                            return@launch
+                        }
+                        checkpointSnoozeUntilMs = System.currentTimeMillis() + 90_000L
+                        stuckCount = 0
                     }
-                    checkpointSnoozeUntilMs = System.currentTimeMillis() + 90_000L
-                    stuckCount = 0
                 }
             }
 

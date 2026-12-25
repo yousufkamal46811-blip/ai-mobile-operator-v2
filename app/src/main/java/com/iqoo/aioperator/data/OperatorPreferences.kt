@@ -29,10 +29,21 @@ class OperatorPreferences(context: Context) {
             plannerFallbackModel = prefs.getString(KEY_PLANNER_FALLBACK_MODEL, OperatorSettings.FALLBACK_PLANNER_MODEL)
                 ?.trim().orEmpty().ifBlank { OperatorSettings.FALLBACK_PLANNER_MODEL },
             voiceName = prefs.getString(KEY_VOICE_NAME, "Aoede") ?: "Aoede",
-            maxSteps = prefs.getInt(KEY_MAX_STEPS, 12).coerceIn(3, 30),
+            wakeWord = prefs.getString(KEY_WAKE_WORD, "জিনি")?.trim().orEmpty().ifBlank { "জিনি" },
+            alwaysAwakeEnabled = prefs.getBoolean(KEY_ALWAYS_AWAKE, false),
+            maxSteps = prefs.getInt(KEY_MAX_STEPS, 25).coerceIn(3, 50),
             streamScreenFrames = prefs.getBoolean(KEY_STREAM_FRAMES, false),
             useHybridVoiceMode = prefs.getBoolean(KEY_USE_HYBRID_VOICE, true),
-            safetyCheckpointEnabled = prefs.getBoolean(KEY_SAFETY_CHECKPOINT, true),
+            safetyCheckpointEnabled = if (prefs.getBoolean(KEY_UNLOCKED_V2_MIGRATED, false)) {
+                prefs.getBoolean(KEY_SAFETY_CHECKPOINT, false)
+            } else {
+                prefs.edit()
+                    .putBoolean(KEY_UNLOCKED_V2_MIGRATED, true)
+                    .putBoolean(KEY_SAFETY_CHECKPOINT, false)
+                    .putInt(KEY_MAX_STEPS, prefs.getInt(KEY_MAX_STEPS, 25).coerceAtLeast(25))
+                    .apply()
+                false
+            },
             handsFreeReplyConfirm = prefs.getBoolean(KEY_HANDS_FREE_CONFIRM, true),
             semiAutoFaqMode = prefs.getBoolean(KEY_SEMI_AUTO_FAQ, true),
             quietHoursEnabled = prefs.getBoolean(KEY_QUIET_ENABLED, false),
@@ -97,15 +108,20 @@ class OperatorPreferences(context: Context) {
             }
             editor.putInt(KEY_API_POOL_CHUNK_COUNT, chunks.size).apply()
         }
-        _settings.value = loadSettings()
+        _settings.value = _settings.value.copy(hasApiKey = cleaned.isNotEmpty())
+    }
+
+    fun appendApiKeys(newKeys: List<String>): List<String> {
+        val existing = getAllApiKeys()
+        val updated = (existing + newKeys.map { it.trim() }.filter { it.isNotEmpty() }).distinct()
+        saveApiKeyPool(updated)
+        return updated
     }
 
     fun saveApiKey(rawKey: String) {
         val trimmed = rawKey.trim()
-        if (trimmed.isEmpty()) {
-            saveApiKeyPool(emptyList())
-        } else {
-            saveApiKeyPool(listOf(trimmed))
+        if (trimmed.isNotEmpty()) {
+            appendApiKeys(listOf(trimmed))
         }
     }
 
@@ -121,10 +137,13 @@ class OperatorPreferences(context: Context) {
             .putString(KEY_PLANNER_MODEL, next.plannerModel.trim().ifBlank { OperatorSettings.DEFAULT_PLANNER_MODEL })
             .putString(KEY_PLANNER_FALLBACK_MODEL, next.plannerFallbackModel.trim().ifBlank { OperatorSettings.FALLBACK_PLANNER_MODEL })
             .putString(KEY_VOICE_NAME, next.voiceName)
-            .putInt(KEY_MAX_STEPS, next.maxSteps.coerceIn(3, 30))
+            .putString(KEY_WAKE_WORD, next.wakeWord.trim().ifBlank { "জিনি" })
+            .putBoolean(KEY_ALWAYS_AWAKE, next.alwaysAwakeEnabled)
+            .putInt(KEY_MAX_STEPS, next.maxSteps.coerceIn(3, 50))
             .putBoolean(KEY_STREAM_FRAMES, next.streamScreenFrames)
             .putBoolean(KEY_USE_HYBRID_VOICE, next.useHybridVoiceMode)
             .putBoolean(KEY_SAFETY_CHECKPOINT, next.safetyCheckpointEnabled)
+            .putBoolean(KEY_UNLOCKED_V2_MIGRATED, true)
             .putBoolean(KEY_HANDS_FREE_CONFIRM, next.handsFreeReplyConfirm)
             .putBoolean(KEY_SEMI_AUTO_FAQ, next.semiAutoFaqMode)
             .putBoolean(KEY_QUIET_ENABLED, next.quietHoursEnabled)
@@ -157,6 +176,9 @@ class OperatorPreferences(context: Context) {
         private const val KEY_PLANNER_MODEL = "planner_model"
         private const val KEY_PLANNER_FALLBACK_MODEL = "planner_fallback_model"
         private const val KEY_VOICE_NAME = "voice_name"
+        private const val KEY_WAKE_WORD = "wake_word"
+        private const val KEY_ALWAYS_AWAKE = "always_awake_enabled"
+        private const val KEY_UNLOCKED_V2_MIGRATED = "unlocked_v2_migrated"
         private const val KEY_MAX_STEPS = "max_steps"
         private const val KEY_STREAM_FRAMES = "stream_screen_frames"
         private const val KEY_USE_HYBRID_VOICE = "use_hybrid_voice"

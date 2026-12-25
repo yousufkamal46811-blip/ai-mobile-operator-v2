@@ -231,6 +231,7 @@ class FloatingOrbService : LifecycleService() {
                 val c = OperatorContainer.getOrNull(applicationContext)
                 c?.taskRunner?.stopEverything("Ghost HUD থেকে Kill-Switch চাপা হয়েছে।")
                 c?.liveSessionManager?.stopLiveCall()
+                c?.voiceEngine?.stopAll()
             }
         }
         stopBtn = kill
@@ -290,10 +291,21 @@ class FloatingOrbService : LifecycleService() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        isExpanded = !isExpanded
-                        pillText.visibility = if (isExpanded) View.VISIBLE else View.GONE
-                        kill.visibility = if (isExpanded) View.VISIBLE else View.GONE
-                        runCatching { windowManager?.updateViewLayout(container, params) }
+                        val c = OperatorContainer.getOrNull(applicationContext)
+                        if (c != null) {
+                            // Tapping the floating AI bubble listens immediately without wake-word!
+                            c.voiceEngine.startActiveListening("জি বস, বলুন...")
+                            pillText.visibility = View.VISIBLE
+                            kill.visibility = View.VISIBLE
+                            isExpanded = true
+                            pillText.text = "🎙 শুনছি, বলুন..."
+                            runCatching { windowManager?.updateViewLayout(container, params) }
+                        } else {
+                            isExpanded = !isExpanded
+                            pillText.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                            kill.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                            runCatching { windowManager?.updateViewLayout(container, params) }
+                        }
                     }
                     true
                 }
@@ -310,8 +322,14 @@ class FloatingOrbService : LifecycleService() {
         lifecycleScope.launch {
             combine(
                 c.taskRunner.state,
-                c.liveSessionManager.state
-            ) { agent, live -> agent to live }.collect { (agent, live) ->
+                c.liveSessionManager.state,
+                c.voiceEngine.state,
+                c.voiceEngine.partialTranscript
+            ) { agent, live, voice, partial -> listOf(agent, live, voice, partial) }.collect { tuple ->
+                val agent = tuple[0] as AgentRunState
+                val live = tuple[1] as LiveSessionState
+                val voice = tuple[2] as LiveSessionState
+                val partial = tuple[3] as String
                 val pill = statusPill ?: return@collect
                 val resume = continueBtn ?: return@collect
 
@@ -338,13 +356,15 @@ class FloatingOrbService : LifecycleService() {
                     }
                     AgentRunState.Idle -> {
                         resume.visibility = View.GONE
-                        pill.text = when (live) {
-                            LiveSessionState.Connecting -> "সংযোগ হচ্ছে..."
-                            is LiveSessionState.Listening -> "🎙 শুনছি..."
-                            is LiveSessionState.Speaking -> "🔊 বলছি..."
-                            is LiveSessionState.Fallback -> "সাধারণ ভয়েস মোড"
-                            is LiveSessionState.Error -> "API Key দিন"
-                            LiveSessionState.Idle -> "প্রস্তুত • Ghost HUD"
+                        val activeVoice = if (voice !is LiveSessionState.Idle) voice else live
+                        pill.text = when {
+                            partial.isNotBlank() -> "🎙 $partial"
+                            activeVoice is LiveSessionState.Connecting -> "সংযোগ হচ্ছে..."
+                            activeVoice is LiveSessionState.Listening -> "🎙 ${activeVoice.statusText}"
+                            activeVoice is LiveSessionState.Speaking -> "🔊 ${activeVoice.statusText}"
+                            activeVoice is LiveSessionState.Fallback -> "সাধারণ ভয়েস মোড"
+                            activeVoice is LiveSessionState.Error -> "API Key দিন"
+                            else -> "AI ট্যাপ করুন"
                         }
                     }
                 }

@@ -92,6 +92,12 @@
         </service>
 
         <service
+            android:name="com.iqoo.aioperator.voice.VoiceOperatorForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
             android:name="com.iqoo.aioperator.service.OperatorTileService"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"

@@ -3,13 +3,20 @@ package com.iqoo.aioperator.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Button
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DocumentScanner
@@ -54,7 +61,9 @@ import com.iqoo.aioperator.ui.screens.ClipboardVaultScreen
 import com.iqoo.aioperator.ui.screens.CustomerOrdersScreen
 import com.iqoo.aioperator.ui.screens.LiveAgentScreen
 import com.iqoo.aioperator.ui.screens.LogsSettingsScreen
+import com.iqoo.aioperator.ui.screens.TrainingBrainScreen
 import com.iqoo.aioperator.ui.screens.VisionScreen
+import com.iqoo.aioperator.data.LiveSessionState
 import com.iqoo.aioperator.ui.theme.CyanAccent
 import com.iqoo.aioperator.ui.theme.ObsidianBg
 import com.iqoo.aioperator.ui.theme.ObsidianSurface
@@ -73,7 +82,7 @@ private val operatorTabs = listOf(
     OperatorTab("লাইভ", Icons.Filled.Mic, Icons.Outlined.Mic, "tab_live"),
     OperatorTab("ভিশন", Icons.Filled.DocumentScanner, Icons.Outlined.DocumentScanner, "tab_vision"),
     OperatorTab("অর্ডার", Icons.Filled.SupportAgent, Icons.Outlined.SupportAgent, "tab_crm"),
-    OperatorTab("ভল্ট", Icons.Filled.ContentPaste, Icons.Outlined.ContentPaste, "tab_vault"),
+    OperatorTab("ট্রেইনিং", Icons.Filled.ContentPaste, Icons.Outlined.ContentPaste, "tab_vault"),
     OperatorTab("সেটিংস", Icons.Filled.Settings, Icons.Outlined.Settings, "tab_settings")
 )
 
@@ -81,11 +90,17 @@ private val operatorTabs = listOf(
 fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
     OperatorTheme {
         var selectedTab by remember { mutableIntStateOf(0) }
+        var trainingSubTab by remember { mutableIntStateOf(0) }
         val snackbarHostState = remember { SnackbarHostState() }
 
         val settings by viewModel.settings.collectAsStateWithLifecycle()
         val liveState by viewModel.liveState.collectAsStateWithLifecycle()
         val transcript by viewModel.liveTranscript.collectAsStateWithLifecycle()
+        val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+        val voiceTranscript by viewModel.voiceTranscript.collectAsStateWithLifecycle()
+        val voicePartial by viewModel.voicePartial.collectAsStateWithLifecycle()
+        val alwaysAwakeRunning by viewModel.alwaysAwakeRunning.collectAsStateWithLifecycle()
+        val memories by viewModel.memories.collectAsStateWithLifecycle()
         val agentState by viewModel.agentState.collectAsStateWithLifecycle()
         val permissions by viewModel.permissions.collectAsStateWithLifecycle()
         val a11yConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
@@ -109,6 +124,7 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
         val plannerWarning by viewModel.plannerModelWarning.collectAsStateWithLifecycle()
         val liveWarning by viewModel.liveModelWarning.collectAsStateWithLifecycle()
         val keyPoolStats by viewModel.keyPoolStats.collectAsStateWithLifecycle()
+        val keyEntries by viewModel.keyEntries.collectAsStateWithLifecycle()
         val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
         val lifecycleOwner = LocalLifecycleOwner.current
@@ -221,14 +237,18 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
                             when (selectedTab) {
                                 0 -> LiveAgentScreen(
                                     settings = settings,
-                                    liveState = liveState,
-                                    transcript = transcript,
+                                    liveState = if (voiceState !is LiveSessionState.Idle) voiceState else liveState,
+                                    transcript = if (voiceTranscript.isNotBlank()) voiceTranscript else transcript,
                                     agentState = agentState,
                                     permissions = permissions,
                                     accessibilityConnected = a11yConnected,
                                     hudRunning = hudRunning,
+                                    alwaysAwakeRunning = alwaysAwakeRunning,
+                                    partialTranscript = voicePartial,
                                     playbooks = playbooks,
                                     onToggleLiveCall = viewModel::toggleLiveCall,
+                                    onToggleAlwaysAwake = viewModel::toggleAlwaysAwakeWakeWord,
+                                    onVoiceMicTest = viewModel::runVoiceAndMicTest,
                                     onSendLiveText = viewModel::sendLiveText,
                                     onStartGoal = viewModel::startGoal,
                                     onRunPlaybook = viewModel::runPlaybook,
@@ -277,35 +297,85 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
                                     }
                                 )
 
-                                3 -> ClipboardVaultScreen(
-                                    clipboardItems = clipboardItems,
-                                    clipboardResult = clipboardResult,
-                                    clipboardBusy = clipboardBusy,
-                                    vaultMacros = vaultMacros,
-                                    vaultUnlocked = vaultUnlocked,
-                                    onCaptureClip = viewModel::captureCurrentClipboard,
-                                    onTogglePin = viewModel::toggleClipPin,
-                                    onDeleteClip = viewModel::deleteClip,
-                                    onCopyText = viewModel::copyClip,
-                                    onTransformClips = viewModel::runClipboardTransform,
-                                    onClearUnpinned = viewModel::clearUnpinnedClips,
-                                    onSetVaultUnlocked = viewModel::setVaultUnlocked,
-                                    onDecryptMacro = viewModel::decryptMacroValue,
-                                    onSaveVaultMacro = viewModel::saveVaultMacro,
-                                    onDeleteVaultMacro = viewModel::deleteVaultMacro,
-                                    onShowMessage = viewModel::showToast
-                                )
+                                3 -> Column(modifier = Modifier.fillMaxSize()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (trainingSubTab == 0) {
+                                            Button(
+                                                onClick = { trainingSubTab = 0 },
+                                                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = ObsidianBg),
+                                                modifier = Modifier.weight(1f).height(48.dp).testTag("subtab_training")
+                                            ) { Text("🧠 ট্রেইনিং ব্রেন") }
+                                            OutlinedButton(
+                                                onClick = { trainingSubTab = 1 },
+                                                modifier = Modifier.weight(1f).height(48.dp).testTag("subtab_vault")
+                                            ) { Text("ক্লিপ ও ভল্ট", color = TextPrimary) }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = { trainingSubTab = 0 },
+                                                modifier = Modifier.weight(1f).height(48.dp).testTag("subtab_training")
+                                            ) { Text("🧠 ট্রেইনিং ব্রেন", color = TextPrimary) }
+                                            Button(
+                                                onClick = { trainingSubTab = 1 },
+                                                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = ObsidianBg),
+                                                modifier = Modifier.weight(1f).height(48.dp).testTag("subtab_vault")
+                                            ) { Text("ক্লিপ ও ভল্ট") }
+                                        }
+                                    }
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (trainingSubTab == 0) {
+                                            TrainingBrainScreen(
+                                                memories = memories,
+                                                onAddMemory = viewModel::addMemory,
+                                                onUpdateMemory = viewModel::updateMemory,
+                                                onToggleMemory = viewModel::toggleMemory,
+                                                onDeleteMemory = viewModel::deleteMemory,
+                                                onTeachNaturalText = viewModel::teachNaturalCommand,
+                                                onExportJson = viewModel::exportMemoriesJson,
+                                                onImportJson = viewModel::importMemoriesJson,
+                                                onCopyText = viewModel::copyClip,
+                                                onShowMessage = viewModel::showToast
+                                            )
+                                        } else {
+                                            ClipboardVaultScreen(
+                                                clipboardItems = clipboardItems,
+                                                clipboardResult = clipboardResult,
+                                                clipboardBusy = clipboardBusy,
+                                                vaultMacros = vaultMacros,
+                                                vaultUnlocked = vaultUnlocked,
+                                                onCaptureClip = viewModel::captureCurrentClipboard,
+                                                onTogglePin = viewModel::toggleClipPin,
+                                                onDeleteClip = viewModel::deleteClip,
+                                                onCopyText = viewModel::copyClip,
+                                                onTransformClips = viewModel::runClipboardTransform,
+                                                onClearUnpinned = viewModel::clearUnpinnedClips,
+                                                onSetVaultUnlocked = viewModel::setVaultUnlocked,
+                                                onDecryptMacro = viewModel::decryptMacroValue,
+                                                onSaveVaultMacro = viewModel::saveVaultMacro,
+                                                onDeleteVaultMacro = viewModel::deleteVaultMacro,
+                                                onShowMessage = viewModel::showToast
+                                            )
+                                        }
+                                    }
+                                }
 
                                 4 -> LogsSettingsScreen(
                                     settings = settings,
                                     keyPoolStats = keyPoolStats,
+                                    keyEntries = keyEntries,
                                     auditLogs = auditLogs,
                                     fetchedModels = fetchedModels,
                                     modelsLoading = modelsLoading,
                                     modelWarningBanner = liveWarning ?: plannerWarning,
                                     onFetchLiveModels = viewModel::fetchLiveModels,
                                     onDismissWarning = viewModel::dismissModelWarnings,
-                                    onSaveKeysBulk = viewModel::saveApiKeysBulk,
+                                    onAddKeysAppend = { text -> viewModel.saveApiKeysBulk(text, append = true) },
+                                    onBulkPasteAppend = viewModel::appendKeysFromTextAndClipboard,
+                                    onRemoveKey = viewModel::removeApiKey,
                                     onClearAllKeys = viewModel::clearAllApiKeys,
                                     onResetKeyHealth = viewModel::resetKeyPoolHealth,
                                     onUpdateSettings = viewModel::updateSettings,
