@@ -57,19 +57,49 @@ class GeminiRestClient(
                 )
             tried.add(apiKey)
 
-            val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey&pageSize=100"
-            val req = Request.Builder().url(url).get().build()
+            val useBearerOnly = apiKey.startsWith("ya29.")
+            val url = if (useBearerOnly) {
+                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
+            } else {
+                "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey&pageSize=100"
+            }
+            val reqBuilder = Request.Builder().url(url).get()
+            if (useBearerOnly) reqBuilder.header("Authorization", "Bearer $apiKey")
+            var req = reqBuilder.build()
 
             val result = runCatching {
                 httpClient.newCall(req).execute().use { resp ->
+                    val code = resp.code
                     val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful && !useBearerOnly && (code == 401 || code == 403) && ApiKeyPoolManager.isBearerFormat(apiKey)) {
+                        val bearerReq = Request.Builder()
+                            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+                            .header("Authorization", "Bearer $apiKey")
+                            .get()
+                            .build()
+                        return@use httpClient.newCall(bearerReq).execute().use { bResp ->
+                            val bBody = bResp.body?.string().orEmpty()
+                            if (!bResp.isSuccessful) {
+                                val apiMsg = parseApiErrorMessage(bBody)
+                                when {
+                                    bResp.code == 429 || bResp.code == 503 -> keyPool.reportRateLimit(apiKey)
+                                    bResp.code == 400 || bResp.code == 401 || bResp.code == 403 -> keyPool.reportInvalidKey(apiKey)
+                                }
+                                lastError = "HTTP ${bResp.code}: ${apiMsg.ifBlank { "Model list লোড হয়নি" }}"
+                                null
+                            } else {
+                                keyPool.reportSuccess(apiKey)
+                                parseModelsResponse(bBody)
+                            }
+                        }
+                    }
                     if (!resp.isSuccessful) {
                         val apiMsg = parseApiErrorMessage(body)
                         when {
-                            resp.code == 429 || resp.code == 503 -> keyPool.reportRateLimit(apiKey)
-                            resp.code == 400 || resp.code == 403 -> keyPool.reportInvalidKey(apiKey)
+                            code == 429 || code == 503 -> keyPool.reportRateLimit(apiKey)
+                            code == 400 || code == 401 || code == 403 -> keyPool.reportInvalidKey(apiKey)
                         }
-                        lastError = "HTTP ${resp.code}: ${apiMsg.ifBlank { "Model list লোড হয়নি" }}"
+                        lastError = "HTTP $code: ${apiMsg.ifBlank { "Model list লোড হয়নি" }}"
                         return@use null
                     }
                     keyPool.reportSuccess(apiKey)
@@ -371,6 +401,59 @@ class GeminiRestClient(
         outcome.text?.trim().orEmpty()
     }
 
+    data class VoiceUnderstandingResult(
+        val transcriptBn: String = "",
+        val isCommand: Boolean = false,
+        val replyBn: String = "",
+        val errorMessage: String? = null
+    )
+
+    /**
+     * Direct AudioRecord WAV -> fast JSON understanding via gemini-3.5-flash-lite.
+     * Works seamlessly on iQOO OriginOS even when Google SpeechRecognizer is unavailable.
+     */
+    suspend fun understandVoiceCommandWithGemini(
+        model: String,
+        wavBytes: ByteArray,
+        wakeWord: String = "জিনি",
+        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL,
+        memoryInjection: String = ""
+    ): VoiceUnderstandingResult = withContext(Dispatchers.IO) {
+        if (wavBytes.isEmpty()) return@withContext VoiceUnderstandingResult()
+        val sys = buildString {
+            appendLine(BANGLA_SYSTEM_INSTRUCTION)
+            if (memoryInjection.isNotBlank()) {
+                appendLine()
+                appendLine(memoryInjection)
+                appendLine()
+            }
+            appendLine("You hear a short Bangladeshi Bangla or English audio clip spoken to the phone assistant named '$wakeWord'.")
+            appendLine("Return STRICT JSON ONLY:")
+            appendLine("""{"transcript_bn":"exact spoken text or empty if silence/noise","is_command":true_or_false,"reply_bn":"short polite natural Bangladeshi Bangla answer if conversational question, else empty string"}""")
+        }
+        val outcome = callWithRotationAndModelFallback(
+            primaryModel = model,
+            fallbackModel = fallbackModel,
+            systemInstruction = sys,
+            textPrompt = "Transcribe and classify this short spoken voice clip.",
+            jpegBytes = null,
+            jsonMode = true,
+            inlineDataBytes = wavBytes,
+            inlineMimeType = "audio/wav"
+        )
+        val raw = outcome.text ?: return@withContext VoiceUnderstandingResult(errorMessage = outcome.errorMessage)
+        runCatching {
+            val obj = JSONObject(cleanJson(raw))
+            VoiceUnderstandingResult(
+                transcriptBn = obj.optString("transcript_bn").trim(),
+                isCommand = obj.optBoolean("is_command", false),
+                replyBn = obj.optString("reply_bn").trim()
+            )
+        }.getOrElse {
+            VoiceUnderstandingResult(transcriptBn = raw.trim())
+        }
+    }
+
     private data class GenerateOutcome(
         val text: String?,
         val usedModel: String,
@@ -479,10 +562,16 @@ class GeminiRestClient(
         jpegBytes: ByteArray?,
         jsonMode: Boolean,
         inlineDataBytes: ByteArray? = null,
-        inlineMimeType: String? = null
+        inlineMimeType: String? = null,
+        forceBearer: Boolean = false
     ): RawAttempt {
         val cleanModel = model.removePrefix("models/")
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+        val useBearer = forceBearer || apiKey.startsWith("ya29.")
+        val url = if (useBearer) {
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        } else {
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+        }
 
         val parts = JSONArray().apply {
             put(JSONObject().put("text", textPrompt))
@@ -523,21 +612,38 @@ class GeminiRestClient(
             )
         }
 
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
             .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
+        if (useBearer) {
+            reqBuilder.header("Authorization", "Bearer $apiKey")
+        }
+        val req = reqBuilder.build()
 
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
+                    // Auto-retry AQ. tokens with Authorization: Bearer header if ?key= gets 401/403
+                    if (!useBearer && (resp.code == 401 || resp.code == 403) && ApiKeyPoolManager.isBearerFormat(apiKey)) {
+                        return@use executeSingleCall(
+                            apiKey = apiKey,
+                            model = model,
+                            systemInstruction = systemInstruction,
+                            textPrompt = textPrompt,
+                            jpegBytes = jpegBytes,
+                            jsonMode = jsonMode,
+                            inlineDataBytes = inlineDataBytes,
+                            inlineMimeType = inlineMimeType,
+                            forceBearer = true
+                        )
+                    }
                     val msg = parseApiErrorMessage(body)
                     val lower = msg.lowercase()
                     val type = when {
                         resp.code == 429 || resp.code == 503 || lower.contains("quota") || lower.contains("resource exhausted") ->
                             ErrorType.RATE_LIMIT
-                        resp.code == 403 || (resp.code == 400 && (lower.contains("api key") || lower.contains("api_key_invalid"))) ->
+                        resp.code == 401 || resp.code == 403 || (resp.code == 400 && (lower.contains("api key") || lower.contains("api_key_invalid"))) ->
                             ErrorType.INVALID_KEY
                         resp.code == 404 || (resp.code == 400 && (lower.contains("not found") || lower.contains("not supported") || lower.contains("unsupported"))) ->
                             ErrorType.MODEL_NOT_FOUND

@@ -90,6 +90,57 @@ object PermissionHelper {
         safeStart(context, intent)
     }
 
+    fun requestIgnoreBatteryOptimizations(context: Context) {
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}")
+        )
+        runCatching {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        }.onFailure {
+            openBatteryOptimizationSettings(context)
+        }
+    }
+
+    fun setHomeLauncherEnabled(context: Context, enabled: Boolean) {
+        runCatching {
+            val comp = ComponentName(context, "com.iqoo.aioperator.launcher.LauncherActivity")
+            val state = if (enabled) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+            context.packageManager.setComponentEnabledSetting(
+                comp,
+                state,
+                PackageManager.DONT_KILL_APP
+            )
+        }
+    }
+
+    fun openHomeLauncherSettings(context: Context) {
+        safeStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
+    }
+
+    fun openDefaultAssistantSettings(context: Context) {
+        safeStart(context, Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+    }
+
+    fun hasCameraPermission(context: Context): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasCallPhonePermission(context: Context): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun safeStart(context: Context, intent: Intent) {
         runCatching {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -17,6 +17,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.iqoo.aioperator.agent.SomScreenAnnotator
+import com.iqoo.aioperator.core.OperatorContainer
 import com.iqoo.aioperator.data.SoMElement
 import com.iqoo.aioperator.data.SomAnnotatedFrame
 import com.iqoo.aioperator.overlay.FloatingOrbService
@@ -43,6 +44,13 @@ class OperatorAccessibilityService : AccessibilityService() {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank() && pkg != packageName) {
             _activePackage.value = pkg
+        }
+        if (event != null) {
+            val container = OperatorContainer.getOrNull(applicationContext)
+            if (container?.macroRecorder?.isRecording?.value == true) {
+                val (w, h) = getScreenDimensions()
+                container.macroRecorder.onAccessibilityEvent(event, w, h)
+            }
         }
     }
 
@@ -239,12 +247,25 @@ class OperatorAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun getScreenSizePublic(): Pair<Int, Int> = getScreenDimensions()
+
+    fun pasteTextPublic(text: String): Boolean = pasteTextIntoFocusedNode(text)
+
+    fun takeSystemScreenshot(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT) }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
+
     fun pressGlobal(action: String): Boolean {
         return when (action.uppercase()) {
             "BACK" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "HOME" -> performGlobalAction(GLOBAL_ACTION_HOME)
             "RECENTS" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
             "NOTIFICATIONS" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "SCREENSHOT" -> takeSystemScreenshot()
             else -> false
         }
     }

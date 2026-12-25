@@ -127,11 +127,12 @@ class AutonomousTaskRunner(
             }
 
             val model = preferences.settings.value.plannerModel
-            val memoryInjection = memoryRepository.buildPromptInjectionBlock(effectiveGoal)
+            val baseMemoryInjection = memoryRepository.buildPromptInjectionBlock(effectiveGoal)
             val history = mutableListOf<String>()
-            var lastHash = 0
+            var lastSignature = ""
             var stuckCount = 0
             var lastActionFailed = false
+            var lastTapTagId: Int? = null
 
             for (step in 1..maxSteps) {
                 // 1) Observe
@@ -190,6 +191,15 @@ class AutonomousTaskRunner(
                     maxSteps = maxSteps,
                     thought = "ধাপ $step/$maxSteps: পরবর্তী অ্যাকশন পরিকল্পনা করছি..."
                 )
+                val appHints = memoryRepository.getNavHintsForApp(frame.activePackage)
+                val memoryInjection = if (appHints.isNotEmpty()) {
+                    buildString {
+                        if (baseMemoryInjection.isNotBlank()) appendLine(baseMemoryInjection)
+                        appendLine("[এই অ্যাপে আগে সফল নেভিগেশন]:")
+                        appHints.take(4).forEach { appendLine("- $it") }
+                    }.trim()
+                } else baseMemoryInjection
+
                 val action = restClient.planNextAction(
                     model = model,
                     goal = effectiveGoal,
@@ -257,7 +267,10 @@ class AutonomousTaskRunner(
                 )
                 val forceGesture = lastActionFailed && action.action == "TAP_TAG"
                 val executed = when (action.action) {
-                    "TAP_TAG" -> action.tagId?.let { service.tapElement(it, forceGesture = forceGesture) } ?: false
+                    "TAP_TAG" -> {
+                        lastTapTagId = action.tagId
+                        action.tagId?.let { service.tapElement(it, forceGesture = forceGesture) } ?: false
+                    }
                     "TYPE_TEXT" -> {
                         val tId = action.tagId
                         val txt = action.text.orEmpty()
@@ -291,17 +304,42 @@ class AutonomousTaskRunner(
                 )
 
                 delay(850L)
+                val preSig = buildUiSignature(frame.activePackage, frame.elements.size, frame.elements.take(6).joinToString("|") { it.labelSummary })
                 val postFrame = service.captureSomFrame(hideOverlayBriefly = true)
-                val noChange = postFrame.uiHash == frame.uiHash || postFrame.uiHash == lastHash
+                val postSig = buildUiSignature(postFrame.activePackage, postFrame.elements.size, postFrame.elements.take(6).joinToString("|") { it.labelSummary })
+                val noChange = postSig == preSig || (lastSignature.isNotEmpty() && postSig == lastSignature)
                 lastActionFailed = !executed || noChange
-                lastHash = postFrame.uiHash
-                stuckCount = if (noChange) stuckCount + 1 else 0
+                lastSignature = postSig
+
+                // Cache successful UI-changing transitions into AgentMemoryRepository
+                if (executed && !noChange && action.action in setOf("TAP_TAG", "OPEN_APP", "TYPE_TEXT")) {
+                    val hint = "${action.action}: ${action.thoughtBangla.ifBlank { summaryDesc }.take(64)}"
+                    memoryRepository.recordNavHint(frame.activePackage, hint)
+                }
+
+                if (noChange) {
+                    stuckCount++
+                    // Self-healing ladder: 1) center-bounds gesture tap, 2) forward scroll, 3) fresh re-plan
+                    if (stuckCount == 1 && lastTapTagId != null && action.action == "TAP_TAG") {
+                        history.add("Self-Heal: gesture center retry on tag=$lastTapTagId")
+                        service.tapElement(lastTapTagId!!, forceGesture = true)
+                        delay(700L)
+                    } else if (stuckCount == 2) {
+                        history.add("Self-Heal: forward scroll recovery")
+                        service.swipeScreen(if (step % 2 == 0) "UP" else "DOWN")
+                        delay(650L)
+                        lastTapTagId = null
+                    }
+                } else {
+                    stuckCount = 0
+                }
 
                 if (stuckCount >= 3) {
                     if (!preferences.settings.value.safetyCheckpointEnabled) {
-                        // In unlocked autonomous mode, auto-recover with swipe/scroll instead of blocking for human Continue
-                        service.swipeScreen(if (step % 2 == 0) "UP" else "DOWN")
+                        // Unlocked autonomous mode: auto-recover with swipe & fresh snapshot re-plan
+                        service.swipeScreen(if (step % 2 == 0) "DOWN" else "UP")
                         stuckCount = 0
+                        lastTapTagId = null
                     } else {
                         val stuckMsg = "স্ক্রিনে কোনো পরিবর্তন হচ্ছে না। অনুগ্রহ করে একটু সাহায্য করে Continue চাপুন।"
                         _state.value = AgentRunState.PausedForHuman(effectiveGoal, step, maxSteps, stuckMsg)
@@ -343,5 +381,9 @@ class AutonomousTaskRunner(
         if (_state.value !is AgentRunState.Running) {
             _state.value = AgentRunState.Idle
         }
+    }
+
+    private fun buildUiSignature(pkg: String, count: Int, labelsPreview: String): String {
+        return "$pkg|$count|${labelsPreview.hashCode()}"
     }
 }

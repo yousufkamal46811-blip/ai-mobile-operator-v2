@@ -49,9 +49,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.iqoo.aioperator.util.PermissionHelper
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -99,8 +101,14 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
         val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
         val voiceTranscript by viewModel.voiceTranscript.collectAsStateWithLifecycle()
         val voicePartial by viewModel.voicePartial.collectAsStateWithLifecycle()
+        val micLevel by viewModel.micLevel.collectAsStateWithLifecycle()
+        val activeVoiceEngineLabel by viewModel.activeVoiceEngineLabel.collectAsStateWithLifecycle()
         val alwaysAwakeRunning by viewModel.alwaysAwakeRunning.collectAsStateWithLifecycle()
+        val context = LocalContext.current
         val memories by viewModel.memories.collectAsStateWithLifecycle()
+        val macroRecording by viewModel.macroRecording.collectAsStateWithLifecycle()
+        val macroSteps by viewModel.macroRecordedSteps.collectAsStateWithLifecycle()
+        val macroPendingSave by viewModel.macroPendingSaveDialog.collectAsStateWithLifecycle()
         val agentState by viewModel.agentState.collectAsStateWithLifecycle()
         val permissions by viewModel.permissions.collectAsStateWithLifecycle()
         val a11yConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
@@ -136,6 +144,13 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
             }
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
+        LaunchedEffect(macroPendingSave) {
+            if (macroPendingSave) {
+                selectedTab = 3
+                trainingSubTab = 0
+            }
         }
 
         LaunchedEffect(toastMessage) {
@@ -257,7 +272,10 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
                                     onContinueCheckpoint = viewModel::continueCheckpoint,
                                     onStopAll = viewModel::stopAll,
                                     onToggleHud = viewModel::toggleFloatingHud,
-                                    onRefreshPermissions = viewModel::refreshPermissions
+                                    onRefreshPermissions = viewModel::refreshPermissions,
+                                    micLevel = micLevel,
+                                    activeEngineLabel = activeVoiceEngineLabel,
+                                    onToggleDirectAudioRecord = viewModel::toggleDirectAudioRecordMode
                                 )
 
                                 1 -> VisionScreen(
@@ -294,7 +312,9 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
                                             val next = if (pkg in s.monitoredPackages) s.monitoredPackages - pkg else s.monitoredPackages + pkg
                                             s.copy(monitoredPackages = next)
                                         }
-                                    }
+                                    },
+                                    onUpdateSettings = viewModel::updateSettings,
+                                    onOpenNotificationSettings = { PermissionHelper.openNotificationListenerSettings(context) }
                                 )
 
                                 3 -> Column(modifier = Modifier.fillMaxSize()) {
@@ -338,7 +358,18 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
                                                 onExportJson = viewModel::exportMemoriesJson,
                                                 onImportJson = viewModel::importMemoriesJson,
                                                 onCopyText = viewModel::copyClip,
-                                                onShowMessage = viewModel::showToast
+                                                onShowMessage = viewModel::showToast,
+                                                macroRecording = macroRecording,
+                                                macroSteps = macroSteps,
+                                                macroPendingSaveDialog = macroPendingSave,
+                                                onStartMacroRecording = viewModel::startMacroRecording,
+                                                onStopMacroRecording = viewModel::stopMacroRecording,
+                                                onDismissMacroSave = viewModel::dismissMacroSaveDialog,
+                                                onClearMacroDraft = viewModel::clearMacroDraft,
+                                                onUpdateMacroStep = viewModel::updateMacroDraftStep,
+                                                onDeleteMacroStep = viewModel::deleteMacroDraftStep,
+                                                onSaveMacroWorkflow = viewModel::saveMacroWorkflow,
+                                                onReplayMacro = viewModel::replayMacroWorkflow
                                             )
                                         } else {
                                             ClipboardVaultScreen(
@@ -379,7 +410,11 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
                                     onClearAllKeys = viewModel::clearAllApiKeys,
                                     onResetKeyHealth = viewModel::resetKeyPoolHealth,
                                     onUpdateSettings = viewModel::updateSettings,
-                                    onClearLogs = viewModel::clearLogs
+                                    onClearLogs = viewModel::clearLogs,
+                                    onToggleHomeLauncher = viewModel::toggleHomeLauncherMode,
+                                    onRequestBatteryKillerOff = viewModel::requestBatteryKillerOff,
+                                    onOpenDefaultAssistant = viewModel::openDefaultAssistantPicker,
+                                    onToggleWatchdog = viewModel::toggleAccessibilityWatchdog
                                 )
                             }
                         }

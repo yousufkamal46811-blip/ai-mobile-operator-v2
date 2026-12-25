@@ -30,6 +30,7 @@ import com.iqoo.aioperator.data.OperatorPreferences
 import com.iqoo.aioperator.memory.AgentMemoryRepository
 import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
+import com.iqoo.aioperator.voice.VoiceSessionCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -119,7 +120,11 @@ class GeminiLiveSessionManager(
 
     init {
         runCatching {
-            tts = TextToSpeech(appContext) { status ->
+            val googleTtsInstalled = runCatching {
+                appContext.packageManager.getPackageInfo("com.google.android.tts", 0)
+                true
+            }.getOrDefault(false)
+            val listener = TextToSpeech.OnInitListener { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     val bdLocale = Locale("bn", "BD")
                     val res = tts?.setLanguage(bdLocale)
@@ -154,6 +159,11 @@ class GeminiLiveSessionManager(
                     ttsReady = true
                 }
             }
+            tts = if (googleTtsInstalled) {
+                TextToSpeech(appContext, listener, "com.google.android.tts")
+            } else {
+                TextToSpeech(appContext, listener)
+            }
         }
     }
 
@@ -178,6 +188,9 @@ class GeminiLiveSessionManager(
         wsReconnectAttempts = 0
         triedWsKeys.clear()
         triedWsKeys.add(apiKey)
+        VoiceSessionCoordinator.acquire(VoiceSessionCoordinator.MicOwner.LIVE_WEBSOCKET) {
+            stopLiveCall()
+        }
         connectWebSocket(apiKey, settings.liveModel, settings.voiceName, settings.streamScreenFrames)
     }
 
@@ -185,14 +198,23 @@ class GeminiLiveSessionManager(
         apiKey: String,
         modelId: String,
         voiceName: String,
-        streamFrames: Boolean
+        streamFrames: Boolean,
+        useBearerHeader: Boolean = false
     ) {
         setupCompleted = false
         _state.value = LiveSessionState.Connecting
         val normalizedModel = if (modelId.startsWith("models/")) modelId.trim() else "models/${modelId.trim()}"
-        val wsUrl =
+        val bearer = useBearerHeader || apiKey.startsWith("ya29.")
+        val wsUrl = if (bearer) {
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        } else {
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
-        val request = Request.Builder().url(wsUrl).build()
+        }
+        val reqBuilder = Request.Builder().url(wsUrl)
+        if (bearer) {
+            reqBuilder.header("Authorization", "Bearer $apiKey")
+        }
+        val request = reqBuilder.build()
 
         webSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -245,9 +267,14 @@ class GeminiLiveSessionManager(
         streamFrames: Boolean,
         errorDetail: String
     ) {
+        if ((code == 401 || code == 403) && ApiKeyPoolManager.isBearerFormat(failedKey) && wsReconnectAttempts == 0) {
+            wsReconnectAttempts++
+            connectWebSocket(failedKey, modelId, voiceName, streamFrames, useBearerHeader = true)
+            return
+        }
         val lower = errorDetail.lowercase()
         val isQuota = code == 429 || lower.contains("429") || lower.contains("quota") || lower.contains("resource exhausted")
-        val isInvalid = code == 403 || lower.contains("api key") || lower.contains("invalid")
+        val isInvalid = code == 401 || code == 403 || lower.contains("api key") || lower.contains("invalid")
 
         if (isQuota) keyPool.reportRateLimit(failedKey)
         if (isInvalid) keyPool.reportInvalidKey(failedKey)
@@ -450,6 +477,7 @@ class GeminiLiveSessionManager(
         isModelSpeaking = false
         turnHadAudioBytes = false
         turnTranscriptBuilder.clear()
+        VoiceSessionCoordinator.release(VoiceSessionCoordinator.MicOwner.LIVE_WEBSOCKET)
         _state.value = LiveSessionState.Idle
     }
 

@@ -1,6 +1,7 @@
 package com.iqoo.aioperator.voice
 
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -24,9 +25,13 @@ import android.speech.tts.UtteranceProgressListener
 import com.iqoo.aioperator.agent.LocalActionRouter
 import com.iqoo.aioperator.agent.LocalRouteResult
 import com.iqoo.aioperator.ai.GeminiRestClient
+import com.iqoo.aioperator.crm.CustomerReplyManager
 import com.iqoo.aioperator.data.LiveSessionState
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.hardware.HardwareActionController
+import com.iqoo.aioperator.hardware.HardwareCommandResult
 import com.iqoo.aioperator.memory.AgentMemoryRepository
+import com.iqoo.aioperator.memory.MacroRecorderManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,7 +63,10 @@ class BulletproofBanglaVoiceEngine(
     private val memoryRepository: AgentMemoryRepository,
     private val restClient: GeminiRestClient,
     private val onStartTaskGoal: (String) -> Unit,
-    private val onEmergencyStop: (String) -> Unit
+    private val onEmergencyStop: (String) -> Unit,
+    private val hardwareController: HardwareActionController? = null,
+    private val customerReplyManager: CustomerReplyManager? = null,
+    private val macroRecorder: MacroRecorderManager? = null
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -88,6 +96,15 @@ class BulletproofBanglaVoiceEngine(
     @Volatile
     private var useWavFallback = false
 
+    @Volatile
+    private var lastSttTextTimeMs = 0L
+
+    @Volatile
+    private var sttCycleStartedMs = 0L
+
+    @Volatile
+    private var sttSawAudioEnergy = false
+
     private val _state = MutableStateFlow<LiveSessionState>(LiveSessionState.Idle)
     val state: StateFlow<LiveSessionState> = _state.asStateFlow()
 
@@ -100,9 +117,30 @@ class BulletproofBanglaVoiceEngine(
     private val _isAlwaysAwake = MutableStateFlow(false)
     val isAlwaysAwake: StateFlow<Boolean> = _isAlwaysAwake.asStateFlow()
 
+    private val _micLevel = MutableStateFlow(0f)
+    val micLevel: StateFlow<Float> = _micLevel.asStateFlow()
+
+    private val _activeEngineLabel = MutableStateFlow("Google STT")
+    val activeEngineLabel: StateFlow<String> = _activeEngineLabel.asStateFlow()
+
     private val watchdogRunnable = object : Runnable {
         override fun run() {
             if (!engineRunning) return
+            val forceDirect = preferences.settings.value.directAudioRecordMode
+            if (forceDirect && !useWavFallback) {
+                switchToWavFallback("Direct AudioRecord (iQOO)")
+                mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+                return
+            }
+            if (!isSpeaking && !useWavFallback && sttSawAudioEnergy &&
+                sttCycleStartedMs > 0L && System.currentTimeMillis() - sttCycleStartedMs > 4_000L &&
+                lastSttTextTimeMs < sttCycleStartedMs
+            ) {
+                // OriginOS SpeechRecognizer heard audio energy but returned 0 chars in 4s -> auto-switch!
+                switchToWavFallback("Auto Direct AudioRecord (iQOO)")
+                mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+                return
+            }
             if (!isSpeaking && !useWavFallback && speechRecognizer == null) {
                 startSpeechRecognizerCycle()
             }
@@ -114,9 +152,38 @@ class BulletproofBanglaVoiceEngine(
         initTts()
     }
 
+    private fun isPackageInstalled(pkg: String): Boolean {
+        return runCatching {
+            appContext.packageManager.getPackageInfo(pkg, 0)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun resolvePreferredGoogleRecognizer(): ComponentName? {
+        val candidates = listOf(
+            ComponentName("com.google.android.tts", "com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService"),
+            ComponentName("com.google.android.googlequicksearchbox", "com.google.android.voicesearch.serviceapi.GoogleRecognitionService")
+        )
+        val installed = runCatching {
+            appContext.packageManager.queryIntentServices(Intent("android.speech.RecognitionService"), 0)
+        }.getOrDefault(emptyList())
+
+        for (cand in candidates) {
+            if (installed.any { it.serviceInfo.packageName == cand.packageName && it.serviceInfo.name == cand.className }) {
+                return cand
+            }
+        }
+        // Fallback: any Google-owned RecognitionService discovered on OriginOS
+        val anyGoogle = installed.firstOrNull {
+            it.serviceInfo.packageName == "com.google.android.tts" ||
+                it.serviceInfo.packageName == "com.google.android.googlequicksearchbox"
+        }
+        return anyGoogle?.let { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
+    }
+
     private fun initTts() {
         runCatching {
-            tts = TextToSpeech(appContext) { status ->
+            val listener = TextToSpeech.OnInitListener { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     val bd = Locale("bn", "BD")
                     val res = tts?.setLanguage(bd)
@@ -153,6 +220,11 @@ class BulletproofBanglaVoiceEngine(
                     ttsReady = true
                 }
             }
+            tts = if (isPackageInstalled("com.google.android.tts")) {
+                TextToSpeech(appContext, listener, "com.google.android.tts")
+            } else {
+                TextToSpeech(appContext, listener)
+            }
         }
     }
 
@@ -160,11 +232,16 @@ class BulletproofBanglaVoiceEngine(
      * Starts always-awake background listening waiting for the wake-word (e.g. "জিনি").
      */
     fun startAlwaysAwake() {
+        VoiceSessionCoordinator.acquire(VoiceSessionCoordinator.MicOwner.HYBRID_ENGINE) {
+            stopAll()
+        }
         _isAlwaysAwake.value = true
         requireWakeWord = true
         engineRunning = true
         consecutiveHardErrors = 0
-        useWavFallback = !SpeechRecognizer.isRecognitionAvailable(appContext)
+        val forceDirect = preferences.settings.value.directAudioRecordMode
+        useWavFallback = forceDirect || !SpeechRecognizer.isRecognitionAvailable(appContext)
+        _activeEngineLabel.value = if (useWavFallback) "Direct AudioRecord" else "Google STT"
         routeSpeakerLoud()
         _state.value = LiveSessionState.Listening(0.05f, "জাগ্রত — '${currentWakeWord()}' বলুন...")
         startWatchdog()
@@ -179,11 +256,16 @@ class BulletproofBanglaVoiceEngine(
      * Direct active listening (bypasses wake-word) triggered by Live Orb, button, or Floating AI bubble.
      */
     fun startActiveListening(statusMessage: String = "শুনছি, বাংলায় বলুন...") {
+        VoiceSessionCoordinator.acquire(VoiceSessionCoordinator.MicOwner.HYBRID_ENGINE) {
+            stopAll()
+        }
         engineRunning = true
         requireWakeWord = false
         activeWindowUntilMs = System.currentTimeMillis() + ACTIVE_WINDOW_MS
         consecutiveHardErrors = 0
-        useWavFallback = !SpeechRecognizer.isRecognitionAvailable(appContext)
+        val forceDirect = preferences.settings.value.directAudioRecordMode
+        useWavFallback = forceDirect || !SpeechRecognizer.isRecognitionAvailable(appContext)
+        _activeEngineLabel.value = if (useWavFallback) "Direct AudioRecord" else "Google STT"
         routeSpeakerLoud()
         _partialTranscript.value = ""
         _state.value = LiveSessionState.Listening(0.1f, statusMessage)
@@ -204,11 +286,29 @@ class BulletproofBanglaVoiceEngine(
         speakLoud("জি বস, আমি ${currentWakeWord()} বলছি। আমার স্পিকার ও মাইক্রোফোন একদম ঠিকঠাক কাজ করছে। এখন আপনি কিছু বলুন।")
     }
 
+    fun applyDirectModeChange(enabled: Boolean) {
+        if (!engineRunning) {
+            useWavFallback = enabled
+            _activeEngineLabel.value = if (enabled) "Direct AudioRecord" else "Google STT"
+            return
+        }
+        if (enabled) {
+            switchToWavFallback("Direct AudioRecord (iQOO)")
+        } else {
+            wavFallbackJob?.cancel()
+            wavFallbackJob = null
+            useWavFallback = !SpeechRecognizer.isRecognitionAvailable(appContext)
+            _activeEngineLabel.value = if (useWavFallback) "Direct AudioRecord" else "Google STT"
+            if (useWavFallback) startWavFallbackLoop() else mainHandler.post { startSpeechRecognizerCycle() }
+        }
+    }
+
     fun stopAll() {
         engineRunning = false
         _isAlwaysAwake.value = false
         requireWakeWord = false
         activeWindowUntilMs = 0L
+        _micLevel.value = 0f
         mainHandler.removeCallbacks(watchdogRunnable)
         wavFallbackJob?.cancel()
         wavFallbackJob = null
@@ -216,6 +316,7 @@ class BulletproofBanglaVoiceEngine(
         runCatching { tts?.stop() }
         isSpeaking = false
         _partialTranscript.value = ""
+        VoiceSessionCoordinator.release(VoiceSessionCoordinator.MicOwner.HYBRID_ENGINE)
         _state.value = LiveSessionState.Idle
     }
 
@@ -325,11 +426,18 @@ class BulletproofBanglaVoiceEngine(
                 return@launch
             }
 
-            // Priority 0: User-Trained Custom Workflows from AgentMemoryRepository FIRST!
+            // Priority 0: User-Trained Custom Workflows (Macro replay if recorded steps exist!)
             val workflow = memoryRepository.findMatchingWorkflow(userCommand)
             if (workflow != null) {
                 val msg = "জি বস, আপনার শেখানো ওয়ার্কফ্লো '${workflow.title}' চালাচ্ছি।"
                 speakLoud(msg)
+                if (workflow.macroSteps.isNotEmpty() && macroRecorder != null) {
+                    val ok = macroRecorder.replaySteps(workflow.macroSteps) { _ -> }
+                    if (ok) {
+                        speakLoud("জি বস, '${workflow.title}' সম্পন্ন হয়েছে।")
+                        return@launch
+                    }
+                }
                 onStartTaskGoal(workflow.content)
                 return@launch
             }
@@ -339,6 +447,39 @@ class BulletproofBanglaVoiceEngine(
             if (taught != null) {
                 speakLoud("জি বস, আমি এটি স্থায়ীভাবে মনে রাখলাম।")
                 return@launch
+            }
+
+            // Priority 1.5: Hands-free Incoming Message Read & Reply ("নতুন মেসেজ কী এসেছে?", "ওকে লিখে দাও ...")
+            if (customerReplyManager != null) {
+                val lowerCmd = userCommand.lowercase()
+                if (lowerCmd.contains("নতুন মেসেজ") || lowerCmd.contains("কোন মেসেজ") ||
+                    lowerCmd.contains("মেসেজ কী এসেছে") || lowerCmd.contains("মেসেজ কি এসেছে") ||
+                    lowerCmd.contains("read messages")
+                ) {
+                    speakLoud(customerReplyManager.getLatestUnreadSummaryBangla())
+                    return@launch
+                }
+                val replyPrefixes = listOf("ওকে লিখে দাও", "রিপ্লাই দাও", "উত্তর দাও", "লিখে দাও", "reply ")
+                val matchedReplyPrefix = replyPrefixes.firstOrNull { lowerCmd.startsWith(it) }
+                if (matchedReplyPrefix != null && userCommand.length > matchedReplyPrefix.length + 2) {
+                    val replyBody = userCommand.substring(matchedReplyPrefix.length).trim(' ', ':', '—', '-', ',', '।')
+                    if (replyBody.isNotBlank()) {
+                        val spoken = customerReplyManager.replyToLatestViaVoice(replyBody)
+                        speakLoud(spoken)
+                        return@launch
+                    }
+                }
+            }
+
+            // Priority 1.8: Direct Camera2 Capture, Live Vision OCR, Torch, Volume, Alarm, Screenshot, Call
+            if (hardwareController != null) {
+                when (val hw = hardwareController.tryHandleVoiceCommand(userCommand)) {
+                    is HardwareCommandResult.Handled -> {
+                        speakLoud(hw.spokenBangla)
+                        return@launch
+                    }
+                    HardwareCommandResult.NotHandled -> Unit
+                }
             }
 
             // Priority 2: Instant Offline Actions (<150ms, 0 API quota)
@@ -417,7 +558,16 @@ class BulletproofBanglaVoiceEngine(
                 return
             }
 
-            val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+            val googleComp = resolvePreferredGoogleRecognizer()
+            val sr = if (googleComp != null) {
+                _activeEngineLabel.value = "Google STT"
+                SpeechRecognizer.createSpeechRecognizer(appContext, googleComp)
+            } else {
+                _activeEngineLabel.value = "System STT"
+                SpeechRecognizer.createSpeechRecognizer(appContext)
+            }
+            sttCycleStartedMs = System.currentTimeMillis()
+            sttSawAudioEnergy = false
             speechRecognizer = sr
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
@@ -430,11 +580,16 @@ class BulletproofBanglaVoiceEngine(
                 }
 
                 override fun onBeginningOfSpeech() {
+                    sttSawAudioEnergy = true
                     _state.value = LiveSessionState.Listening(0.45f, "আপনার কথা শুনছি...")
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {
                     val amp = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                    _micLevel.value = amp
+                    if (amp > 0.22f) {
+                        sttSawAudioEnergy = true
+                    }
                     val cur = _state.value
                     if (cur is LiveSessionState.Listening) {
                         _state.value = cur.copy(amplitude = amp)
@@ -449,6 +604,10 @@ class BulletproofBanglaVoiceEngine(
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH,
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            if (sttSawAudioEnergy && lastSttTextTimeMs < sttCycleStartedMs) {
+                                switchToWavFallback("Auto Direct AudioRecord (iQOO)")
+                                return
+                            }
                             consecutiveHardErrors = 0
                             mainHandler.postDelayed({ startSpeechRecognizerCycle() }, 300L)
                         }
@@ -458,8 +617,8 @@ class BulletproofBanglaVoiceEngine(
                         }
                         else -> {
                             consecutiveHardErrors++
-                            if (consecutiveHardErrors >= 3) {
-                                switchToWavFallback()
+                            if (consecutiveHardErrors >= 2) {
+                                switchToWavFallback("Auto Direct AudioRecord (iQOO)")
                             } else {
                                 destroySpeechRecognizer()
                                 mainHandler.postDelayed({ startSpeechRecognizerCycle() }, 650L)
@@ -473,6 +632,7 @@ class BulletproofBanglaVoiceEngine(
                     val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
                     if (spoken.isNotBlank()) {
+                        lastSttTextTimeMs = System.currentTimeMillis()
                         processTextOrSpeechCommand(spoken, bypassWakeWord = !requireWakeWord)
                     } else if (engineRunning && !isSpeaking) {
                         mainHandler.postDelayed({ startSpeechRecognizerCycle() }, 250L)
@@ -483,6 +643,7 @@ class BulletproofBanglaVoiceEngine(
                     val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
                     if (partial.isNotBlank()) {
+                        lastSttTextTimeMs = System.currentTimeMillis()
                         _partialTranscript.value = partial
                         _lastTranscript.value = "আপনি বলছেন: $partial"
                     }
@@ -501,18 +662,19 @@ class BulletproofBanglaVoiceEngine(
             sr.startListening(intent)
         }.onFailure {
             consecutiveHardErrors++
-            if (consecutiveHardErrors >= 3) {
-                switchToWavFallback()
+            if (consecutiveHardErrors >= 2) {
+                switchToWavFallback("Auto Direct AudioRecord (iQOO)")
             } else if (engineRunning) {
                 mainHandler.postDelayed({ startSpeechRecognizerCycle() }, 800L)
             }
         }
     }
 
-    private fun switchToWavFallback() {
+    private fun switchToWavFallback(reasonLabel: String = "Direct AudioRecord (iQOO)") {
         useWavFallback = true
+        _activeEngineLabel.value = reasonLabel
         mainHandler.post { destroySpeechRecognizer() }
-        _state.value = LiveSessionState.Listening(0.1f, "অডিও ফলব্যাক (Gemini WAV) চালু...")
+        _state.value = LiveSessionState.Listening(0.1f, "ডাইরেক্ট মাইক চালু ($reasonLabel)...")
         startWavFallbackLoop()
     }
 
@@ -533,21 +695,32 @@ class BulletproofBanglaVoiceEngine(
 
             while (isActive && engineRunning && useWavFallback) {
                 if (isSpeaking) {
+                    _micLevel.value = 0f
                     delay(200L)
                     continue
                 }
                 val pcmOut = ByteArrayOutputStream()
                 val recorder = runCatching {
                     AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
                         sampleRate,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
                         maxOf(minBuf * 2, 6400)
                     )
-                }.getOrNull() ?: break
+                }.getOrElse {
+                    runCatching {
+                        AudioRecord(
+                            MediaRecorder.AudioSource.MIC,
+                            sampleRate,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            maxOf(minBuf * 2, 6400)
+                        )
+                    }.getOrNull()
+                } ?: break
 
-                val buf = ByteArray(3200)
+                val buf = ByteArray(3200) // 100ms chunk at 16kHz 16-bit mono
                 var heardSpeech = false
                 var silenceChunks = 0
                 runCatching { recorder.startRecording() }.onFailure {
@@ -556,43 +729,78 @@ class BulletproofBanglaVoiceEngine(
                     continue
                 }
 
-                val maxChunks = 60 // ~6 seconds utterance max
+                val maxChunks = 75 // ~7.5 seconds max utterance
                 var chunks = 0
                 while (isActive && engineRunning && !isSpeaking && chunks < maxChunks) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read > 0) {
                         val amp = computeAmp(buf, read)
+                        _micLevel.value = amp
                         _state.value = LiveSessionState.Listening(
                             amp,
-                            if (heardSpeech) "রেকর্ড হচ্ছে..." else "শুনছি (WAV ফলব্যাক)..."
+                            if (heardSpeech) "রেকর্ড হচ্ছে (Direct Mic)..." else "শুনছি (Direct Mic)..."
                         )
-                        if (amp > 0.08f) {
+                        if (amp > 0.07f) {
                             heardSpeech = true
                             silenceChunks = 0
                             pcmOut.write(buf, 0, read)
                         } else if (heardSpeech) {
                             pcmOut.write(buf, 0, read)
                             silenceChunks++
-                            if (silenceChunks >= 9) break
+                            // 11 * ~100ms = 1.1s silence-end VAD
+                            if (silenceChunks >= 11) break
                         }
                     }
                     chunks++
                 }
+                _micLevel.value = 0f
                 runCatching {
                     recorder.stop()
                     recorder.release()
                 }
 
                 val pcmBytes = pcmOut.toByteArray()
-                if (heardSpeech && pcmBytes.size > sampleRate) {
+                if (heardSpeech && pcmBytes.size > sampleRate / 2) {
+                    _partialTranscript.value = "বোঝা হচ্ছে..."
                     val wav = wrapPcmAsWav(pcmBytes, sampleRate)
-                    val transcript = restClient.transcribeAudioWithGemini(
+                    val memBlock = memoryRepository.buildPromptInjectionBlock("")
+                    val result = restClient.understandVoiceCommandWithGemini(
                         model = preferences.settings.value.plannerModel,
                         wavBytes = wav,
-                        fallbackModel = preferences.settings.value.plannerFallbackModel
+                        wakeWord = currentWakeWord(),
+                        fallbackModel = preferences.settings.value.plannerFallbackModel,
+                        memoryInjection = memBlock
                     )
+                    val transcript = result.transcriptBn.trim()
                     if (transcript.isNotBlank()) {
-                        processTextOrSpeechCommand(transcript, bypassWakeWord = !requireWakeWord)
+                        _partialTranscript.value = transcript
+                        val wake = currentWakeWord().lowercase()
+                        val wakeVariants = listOf(wake, "হেই $wake", "hey $wake", "ওকে $wake", "জিনি", "gini", "jini", "genie", "অপারেটর")
+                            .map { it.lowercase() }.distinct()
+                        val bypass = !requireWakeWord || System.currentTimeMillis() <= activeWindowUntilMs
+                        val heardWake = wakeVariants.any { transcript.lowercase().contains(it) }
+                        if (bypass || heardWake) {
+                            val cleanCmd = if (heardWake) extractCommandAfterWakeWord(transcript, wakeVariants) else transcript
+                            if (cleanCmd.isBlank()) {
+                                vibrateShort()
+                                activeWindowUntilMs = System.currentTimeMillis() + ACTIVE_WINDOW_MS
+                                speakLoud("জি বস, বলুন?")
+                            } else if (!result.isCommand && result.replyBn.isNotBlank()) {
+                                activeWindowUntilMs = System.currentTimeMillis() + ACTIVE_WINDOW_MS
+                                _lastTranscript.value = "আপনি বলেছেন: $cleanCmd"
+                                speakLoud(result.replyBn)
+                            } else {
+                                activeWindowUntilMs = System.currentTimeMillis() + ACTIVE_WINDOW_MS
+                                routeCommandByPriority(cleanCmd)
+                            }
+                        } else {
+                            _partialTranscript.value = ""
+                        }
+                    } else {
+                        _partialTranscript.value = ""
+                        if (!result.errorMessage.isNullOrBlank()) {
+                            _lastTranscript.value = result.errorMessage
+                        }
                     }
                 }
                 delay(150L)

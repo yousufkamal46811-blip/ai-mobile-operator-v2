@@ -53,6 +53,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -121,7 +122,10 @@ fun LiveAgentScreen(
     onContinueCheckpoint: () -> Unit,
     onStopAll: () -> Unit,
     onToggleHud: () -> Unit,
-    onRefreshPermissions: () -> Unit
+    onRefreshPermissions: () -> Unit,
+    micLevel: Float = 0f,
+    activeEngineLabel: String = "Google STT",
+    onToggleDirectAudioRecord: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     var goalText by remember { mutableStateOf("") }
@@ -370,6 +374,57 @@ fun LiveAgentScreen(
                         .testTag("voice_mic_test_button")
                 ) {
                     Text("🔊 ভয়েস ও মাইক টেস্ট", color = CyanAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        // Real-time Mic dB Level Bar & iQOO Direct AudioRecord Mode Toggle
+        item {
+            ObsidianCard(
+                containerColor = ObsidianSurfaceHigh,
+                borderColor = if (settings.directAudioRecordMode) EmeraldReady.copy(alpha = 0.55f) else ObsidianBorder,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("🎙️ ডাইরেক্ট মাইক মোড (iQOO AudioRecord)", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            text = "ইঞ্জিন: $activeEngineLabel • OriginOS-এ ১০০% নির্ভরযোগ্য",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = settings.directAudioRecordMode,
+                        onCheckedChange = onToggleDirectAudioRecord,
+                        modifier = Modifier.testTag("direct_audiorecord_switch")
+                    )
+                }
+                if (isCallActive || alwaysAwakeRunning || micLevel > 0.01f) {
+                    Spacer(Modifier.height(6.dp))
+                    val barCount = 14
+                    val activeBars = (micLevel * barCount).toInt().coerceIn(0, barCount)
+                    val meterText = buildString {
+                        append("মাইক সিগন্যাল: ")
+                        repeat(barCount) { idx ->
+                            val ch = when {
+                                idx >= activeBars -> '▁'
+                                idx < 4 -> '▃'
+                                idx < 9 -> '▅'
+                                else -> '▇'
+                            }
+                            append(ch)
+                        }
+                    }
+                    Text(
+                        text = meterText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (activeBars > 2) EmeraldReady else CyanAccent
+                    )
                 }
             }
         }

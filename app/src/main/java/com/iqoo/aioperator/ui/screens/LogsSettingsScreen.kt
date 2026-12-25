@@ -1,5 +1,8 @@
 package com.iqoo.aioperator.ui.screens
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -45,9 +48,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.iqoo.aioperator.util.PermissionHelper
 import com.iqoo.aioperator.data.AuditLogEntry
 import com.iqoo.aioperator.data.FetchedModelsResult
 import com.iqoo.aioperator.data.OperatorSettings
@@ -87,8 +92,21 @@ fun LogsSettingsScreen(
     onClearAllKeys: () -> Unit,
     onResetKeyHealth: () -> Unit,
     onUpdateSettings: ((OperatorSettings) -> OperatorSettings) -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    onToggleHomeLauncher: (Boolean) -> Unit = {},
+    onRequestBatteryKillerOff: () -> Unit = {},
+    onOpenDefaultAssistant: () -> Unit = {},
+    onToggleWatchdog: (Boolean) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    var cameraGranted by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
+    var callGranted by remember { mutableStateOf(PermissionHelper.hasCallPhonePermission(context)) }
+    val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        cameraGranted = granted
+    }
+    val callPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        callGranted = granted
+    }
     var bulkKeyInput by remember { mutableStateOf("") }
     var customPlannerInput by remember { mutableStateOf(settings.plannerModel) }
     var customLiveInput by remember { mutableStateOf(settings.liveModel) }
@@ -181,7 +199,7 @@ fun LogsSettingsScreen(
                     value = bulkKeyInput,
                     onValueChange = { bulkKeyInput = it },
                     label = { Text("১ থেকে ৫০০+ Gemini API Key পেস্ট করুন (কমা/নতুন লাইন/স্পেস)") },
-                    placeholder = { Text("AIzaSy... (স্বয়ংক্রিয়ভাবে Regex দিয়ে আলাদা ও ডিডুপ হবে)") },
+                    placeholder = { Text("AIzaSy... / AQ.... (স্বয়ংক্রিয়ভাবে Regex দিয়ে আলাদা ও ডিডুপ হবে)") },
                     minLines = 3,
                     maxLines = 6,
                     modifier = Modifier
@@ -603,6 +621,86 @@ fun LogsSettingsScreen(
                         checked = settings.quietHoursEnabled,
                         onCheckedChange = { checked -> onUpdateSettings { it.copy(quietHoursEnabled = checked) } }
                     )
+                }
+            }
+        }
+
+        // 24/7 Immortal Mode & Hardware Controls
+        item {
+            ObsidianCard(borderColor = CyanAccent.copy(alpha = 0.45f)) {
+                Text("🏠 ২৪/৭ অমর মোড (Immortal Mode)", style = MaterialTheme.typography.titleSmall, color = CyanAccent)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("🏠 ২৪/৭ এআই হোম লঞ্চার মোড", style = MaterialTheme.typography.bodyMedium)
+                        Text("ডিফল্ট হোম স্ক্রিন হিসেবে জিনি AI লঞ্চার ব্যবহার করুন", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                    Switch(
+                        checked = settings.homeLauncherEnabled,
+                        onCheckedChange = onToggleHomeLauncher,
+                        modifier = Modifier.testTag("home_launcher_switch")
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Accessibility Watchdog", style = MaterialTheme.typography.bodyMedium)
+                        Text("সার্ভিস বন্ধ হলে অটো-হিল বা সতর্কবার্তা দেবে", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                    Switch(
+                        checked = settings.accessibilityWatchdogEnabled,
+                        onCheckedChange = onToggleWatchdog
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onRequestBatteryKillerOff,
+                    colors = ButtonDefaults.buttonColors(containerColor = AmberWarn, contentColor = ObsidianBg),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("battery_killer_off_button")
+                ) {
+                    Text("⚡ ব্যাটারি কিলার বন্ধ করুন (24/7 Active)")
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenDefaultAssistant,
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Text("Default Digital Assistant সেট করুন", color = CyanAccent)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { cameraPermLauncher.launch(Manifest.permission.CAMERA) },
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text(
+                            if (cameraGranted) "✓ ক্যামেরা চালু" else "ক্যামেরা অনুমতি",
+                            color = if (cameraGranted) EmeraldReady else TextPrimary
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { callPermLauncher.launch(Manifest.permission.CALL_PHONE) },
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text(
+                            if (callGranted) "✓ কল চালু" else "কল অনুমতি",
+                            color = if (callGranted) EmeraldReady else TextPrimary
+                        )
+                    }
                 }
             }
         }

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.core.content.FileProvider
 import com.iqoo.aioperator.ai.GeminiRestClient
+import com.iqoo.aioperator.data.AuditLogEntry
 import com.iqoo.aioperator.data.CustomerOrder
 import com.iqoo.aioperator.data.OperatorDatabase
 import com.iqoo.aioperator.data.OperatorPreferences
@@ -38,6 +39,10 @@ class CustomerReplyManager(
 
     private val replyActions = ConcurrentHashMap<String, Pair<Notification.Action, RemoteInput>>()
     private val recentSignatures = ConcurrentHashMap<String, Long>()
+    private val seenNotificationKeys = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    var onSpeakAnnouncement: ((String) -> Unit)? = null
 
     private val _pendingMessages = MutableStateFlow<List<PendingCustomerMessage>>(emptyList())
     val pendingMessages: StateFlow<List<PendingCustomerMessage>> = _pendingMessages.asStateFlow()
@@ -47,10 +52,17 @@ class CustomerReplyManager(
         senderName: String,
         messageText: String,
         replyAction: Notification.Action?,
-        remoteInput: RemoteInput?
+        remoteInput: RemoteInput?,
+        notificationKey: String = ""
     ) {
         val cleanText = messageText.trim()
         if (cleanText.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        if (notificationKey.isNotBlank()) {
+            val prevKeyTime = seenNotificationKeys.put(notificationKey, now)
+            if (prevKeyTime != null && now - prevKeyTime < 120_000L) return
+        }
 
         // Guard against OTP/banking/security alerts using whole-word boundaries.
         val sensitiveChatRegex = Regex(
@@ -61,7 +73,6 @@ class CustomerReplyManager(
             return
         }
 
-        val now = System.currentTimeMillis()
         val sig = "$packageName|$senderName|${cleanText.take(60)}"
         val lastSeen = recentSignatures[sig] ?: 0L
         if (now - lastSeen < 60_000L) return // 60s duplicate guard
@@ -99,7 +110,17 @@ class CustomerReplyManager(
         )
         _pendingMessages.value = listOf(pending) + _pendingMessages.value.take(24)
 
-        // Upgrade draft via Gemini using the auto-rotating API key pool.
+        val settings = preferences.settings.value
+        val bgEnabled = settings.bgAutoOperatorEnabled
+        val shouldAnnounce = bgEnabled && settings.bgVoiceAnnounceEnabled
+        val shouldAutoReply = bgEnabled && settings.bgAutoReplyEnabled && !preferences.isInQuietHours() && pending.hasRemoteInput
+
+        if (shouldAnnounce) {
+            val announce = "${pending.sourceAppLabel} এ ${pending.senderName} লিখেছেন: ${cleanText.take(90)}"
+            onSpeakAnnouncement?.invoke(announce)
+        }
+
+        // Upgrade draft via Gemini using the auto-rotating API key pool + Training Brain.
         if (preferences.getAllApiKeys().isNotEmpty()) {
             scope.launch {
                 val aiDraft = restClient.draftBanglishReply(
@@ -112,7 +133,68 @@ class CustomerReplyManager(
                     memoryInjection = memoryRepository.buildPromptInjectionBlock(cleanText)
                 )
                 updateDraft(msgId, aiDraft)
+
+                if (shouldAutoReply && aiDraft.isNotBlank()) {
+                    val sent = sendConfirmedReply(msgId, aiDraft)
+                    database.appendAuditLog(
+                        AuditLogEntry(
+                            taskGoal = "Auto-Reply (${pending.sourceAppLabel})",
+                            stepIndex = 1,
+                            actionType = "BG_AUTO_REPLY",
+                            targetSummary = "${pending.senderName}: ${aiDraft.take(90)}",
+                            resultStatus = if (sent) "SENT" else "COPIED"
+                        )
+                    )
+                    if (sent && shouldAnnounce) {
+                        onSpeakAnnouncement?.invoke("${pending.senderName} কে অটো-রিপ্লাই পাঠিয়েছি।")
+                    }
+                }
             }
+        } else if (shouldAutoReply && matchedRule != null) {
+            val sent = sendConfirmedReply(msgId, initialDraft)
+            scope.launch {
+                database.appendAuditLog(
+                    AuditLogEntry(
+                        taskGoal = "Rule Auto-Reply (${pending.sourceAppLabel})",
+                        stepIndex = 1,
+                        actionType = "BG_RULE_REPLY",
+                        targetSummary = "${pending.senderName}: ${initialDraft.take(90)}",
+                        resultStatus = if (sent) "SENT" else "COPIED"
+                    )
+                )
+            }
+        }
+    }
+
+    fun getLatestUnreadSummaryBangla(): String {
+        val latest = _pendingMessages.value.firstOrNull()
+            ?: return "এই মুহূর্তে কোনো নতুন মেসেজ নেই।"
+        val count = _pendingMessages.value.size
+        val extra = if (count > 1) " মোট $count টি নতুন মেসেজ আছে।" else ""
+        return "${latest.sourceAppLabel} এ ${latest.senderName} লিখেছেন: ${latest.messageText.take(120)}।$extra উত্তর দিতে বলুন: ওকে লিখে দাও, তারপর আপনার বার্তা।"
+    }
+
+    fun replyToLatestViaVoice(replyText: String): String {
+        val clean = replyText.trim()
+        if (clean.isEmpty()) return "কী রিপ্লাই পাঠাবো তা স্পষ্ট বুঝতে পারিনি।"
+        val latest = _pendingMessages.value.firstOrNull()
+            ?: return "রিপ্লাই পাঠানোর মতো কোনো সাম্প্রতিক মেসেজ নেই।"
+        val sent = sendConfirmedReply(latest.id, clean)
+        scope.launch {
+            database.appendAuditLog(
+                AuditLogEntry(
+                    taskGoal = "Voice Reply (${latest.sourceAppLabel})",
+                    stepIndex = 1,
+                    actionType = "VOICE_REPLY",
+                    targetSummary = "${latest.senderName}: ${clean.take(90)}",
+                    resultStatus = if (sent) "SENT" else "COPIED"
+                )
+            )
+        }
+        return if (sent) {
+            "জি বস, ${latest.senderName} কে রিপ্লাই পাঠিয়ে দিয়েছি।"
+        } else {
+            "সরাসরি রিপ্লাই পাঠানো যায়নি, তবে মেসেজটি ক্লিপবোর্ডে কপি করে দিয়েছি।"
         }
     }
 

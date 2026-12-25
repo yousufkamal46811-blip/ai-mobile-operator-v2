@@ -27,6 +27,7 @@ import com.iqoo.aioperator.data.VisionOcrResult
 import com.iqoo.aioperator.data.WorkflowPlaybook
 import com.iqoo.aioperator.memory.AgentMemoryItem
 import com.iqoo.aioperator.memory.MemoryCategory
+import com.iqoo.aioperator.memory.RecordedMacroStep
 import com.iqoo.aioperator.overlay.FloatingOrbService
 import com.iqoo.aioperator.security.ApiKeyEntry
 import com.iqoo.aioperator.security.ApiKeyPoolManager
@@ -60,8 +61,13 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     val voiceState: StateFlow<LiveSessionState> = container.voiceEngine.state
     val voiceTranscript: StateFlow<String> = container.voiceEngine.lastTranscript
     val voicePartial: StateFlow<String> = container.voiceEngine.partialTranscript
+    val micLevel: StateFlow<Float> = container.voiceEngine.micLevel
+    val activeVoiceEngineLabel: StateFlow<String> = container.voiceEngine.activeEngineLabel
     val alwaysAwakeRunning: StateFlow<Boolean> = VoiceOperatorForegroundService.isRunning
     val memories: StateFlow<List<AgentMemoryItem>> = container.memoryRepository.memories
+    val macroRecording: StateFlow<Boolean> = container.macroRecorder.isRecording
+    val macroRecordedSteps: StateFlow<List<RecordedMacroStep>> = container.macroRecorder.recordedSteps
+    val macroPendingSaveDialog: StateFlow<Boolean> = container.macroRecorder.pendingSaveDialog
     val agentState: StateFlow<AgentRunState> = container.taskRunner.state
     val pendingMessages: StateFlow<List<PendingCustomerMessage>> = container.customerReplyManager.pendingMessages
     val latestSomFrame: StateFlow<SomAnnotatedFrame?> = OperatorAccessibilityService.latestFrame
@@ -161,6 +167,15 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         container.voiceEngine.runVoiceAndMicTest()
     }
 
+    fun toggleDirectAudioRecordMode(enabled: Boolean) {
+        updateSettings { it.copy(directAudioRecordMode = enabled) }
+        container.voiceEngine.applyDirectModeChange(enabled)
+        showNativeToast(
+            if (enabled) "ডাইরেক্ট মাইক মোড (iQOO AudioRecord) চালু হয়েছে!"
+            else "Google SpeechRecognizer মোড চালু হয়েছে।"
+        )
+    }
+
     fun sendLiveText(text: String) {
         if (settings.value.useHybridVoiceMode) {
             container.voiceEngine.processTextOrSpeechCommand(text, bypassWakeWord = true)
@@ -228,6 +243,99 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
 
     fun importMemoriesJson(rawJson: String): Int {
         return container.memoryRepository.importFromJson(rawJson, merge = true)
+    }
+
+    // Watch & Learn Macro Recorder
+    fun startMacroRecording() {
+        val ctx = getApplication<Application>()
+        if (!PermissionHelper.snapshot(ctx).accessibilityEnabled) {
+            showNativeToast("ম্যাক্রো রেকর্ড করতে প্রথমে Accessibility Service চালু করুন।")
+            PermissionHelper.openAccessibilitySettings(ctx)
+            return
+        }
+        if (PermissionHelper.snapshot(ctx).overlayEnabled && !FloatingOrbService.isRunning.value) {
+            FloatingOrbService.start(ctx)
+        }
+        container.macroRecorder.startRecording()
+        showNativeToast("রেকর্ডিং শুরু! এখন যেকোনো অ্যাপে কাজ করুন, তারপর Ghost HUD-এ সেভ চাপুন।")
+    }
+
+    fun stopMacroRecording() {
+        container.macroRecorder.stopRecording(openSaveDialog = true)
+    }
+
+    fun dismissMacroSaveDialog() {
+        container.macroRecorder.dismissSaveDialog()
+    }
+
+    fun clearMacroDraft() {
+        container.macroRecorder.clearDraft()
+    }
+
+    fun updateMacroDraftStep(index: Int, step: RecordedMacroStep) {
+        container.macroRecorder.updateStep(index, step)
+    }
+
+    fun deleteMacroDraftStep(index: Int) {
+        container.macroRecorder.deleteStep(index)
+    }
+
+    fun saveMacroWorkflow(title: String, triggerPhrase: String) {
+        val saved = container.macroRecorder.saveAsWorkflow(
+            memoryRepository = container.memoryRepository,
+            title = title,
+            triggerPhrase = triggerPhrase
+        )
+        if (saved != null) {
+            showNativeToast("ম্যাক্রো ওয়ার্কফ্লো '${saved.title}' সেভ হয়েছে!")
+        } else {
+            showNativeToast("সেভ করার মতো কোনো রেকর্ড করা ধাপ নেই।")
+        }
+    }
+
+    fun replayMacroWorkflow(item: AgentMemoryItem) {
+        if (item.macroSteps.isEmpty()) {
+            startGoal(item.content)
+            return
+        }
+        viewModelScope.launch {
+            showNativeToast("ম্যাক্রো '${item.title}' চালানো হচ্ছে...")
+            val ok = container.macroRecorder.replaySteps(item.macroSteps) { _ -> }
+            showNativeToast(if (ok) "ম্যাক্রো রিপ্লে সম্পন্ন হয়েছে।" else "Accessibility চালু করুন।")
+        }
+    }
+
+    // 24/7 Immortal Mode helpers
+    fun toggleHomeLauncherMode(enabled: Boolean) {
+        val ctx = getApplication<Application>()
+        PermissionHelper.setHomeLauncherEnabled(ctx, enabled)
+        updateSettings { it.copy(homeLauncherEnabled = enabled) }
+        if (enabled) {
+            showNativeToast("AI Home Launcher চালু হয়েছে — ডিফল্ট হোম হিসেবে সিলেক্ট করুন।")
+            PermissionHelper.openHomeLauncherSettings(ctx)
+        } else {
+            showNativeToast("AI Home Launcher বন্ধ করা হয়েছে।")
+        }
+    }
+
+    fun requestBatteryKillerOff() {
+        PermissionHelper.requestIgnoreBatteryOptimizations(getApplication())
+    }
+
+    fun openDefaultAssistantPicker() {
+        PermissionHelper.openDefaultAssistantSettings(getApplication())
+    }
+
+    fun toggleAccessibilityWatchdog(enabled: Boolean) {
+        updateSettings { it.copy(accessibilityWatchdogEnabled = enabled) }
+        if (enabled) {
+            container.accessibilityWatchdog.startMonitoring()
+            container.accessibilityWatchdog.checkNow()
+            showNativeToast("Accessibility Watchdog চালু হয়েছে।")
+        } else {
+            container.accessibilityWatchdog.stopMonitoring()
+            showNativeToast("Accessibility Watchdog বন্ধ করা হয়েছে।")
+        }
     }
 
     fun toggleFloatingHud() {
@@ -522,9 +630,9 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun saveApiKeysBulk(rawBulkText: String, append: Boolean = true): Boolean {
-        val extracted = ApiKeyPoolManager.extractKeysFromBulkText(rawBulkText)
+        val extracted = ApiKeyPoolManager.extractKeysFromBulkText(rawBulkText, allowSingleFallback = true)
         if (extracted.isEmpty()) {
-            showNativeToast("কোনো সঠিক AIza... কী পাওয়া যায়নি।")
+            showNativeToast("কোনো সঠিক API Key (AIza... / AQ....) পাওয়া যায়নি।")
             return false
         }
         val existingKeys = container.preferences.getAllApiKeys()
@@ -561,9 +669,9 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
-        val extracted = ApiKeyPoolManager.extractKeysFromBulkText(combined.toString())
+        val extracted = ApiKeyPoolManager.extractKeysFromBulkText(combined.toString(), allowSingleFallback = false)
         if (extracted.isEmpty()) {
-            showNativeToast("ক্লিপবোর্ড বা টেক্সট বক্সে কোনো সঠিক AIza... কী পাওয়া যায়নি।")
+            showNativeToast("কোনো সঠিক API Key (AIza... / AQ....) পাওয়া যায়নি।")
             return false
         }
         val existingKeys = container.preferences.getAllApiKeys()

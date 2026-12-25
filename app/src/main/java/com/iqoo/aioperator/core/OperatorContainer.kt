@@ -9,8 +9,11 @@ import com.iqoo.aioperator.crm.CustomerReplyManager
 import com.iqoo.aioperator.data.CustomerOrder
 import com.iqoo.aioperator.data.OperatorDatabase
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.hardware.HardwareActionController
 import com.iqoo.aioperator.memory.AgentMemoryRepository
+import com.iqoo.aioperator.memory.MacroRecorderManager
 import com.iqoo.aioperator.security.ApiKeyPoolManager
+import com.iqoo.aioperator.service.AccessibilityWatchdog
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import com.iqoo.aioperator.voice.BulletproofBanglaVoiceEngine
 import kotlinx.coroutines.CoroutineScope
@@ -30,8 +33,12 @@ class OperatorContainer private constructor(context: Context) {
     val restClient = GeminiRestClient(keyPool)
     val clipboardTracker = MultiClipboardTracker(appContext, database, preferences, restClient)
     val customerReplyManager = CustomerReplyManager(appContext, database, preferences, restClient, memoryRepository)
+    val hardwareController = HardwareActionController(appContext, preferences, restClient)
+    val macroRecorder = MacroRecorderManager(appContext)
 
     lateinit var taskRunner: AutonomousTaskRunner
+        private set
+    lateinit var accessibilityWatchdog: AccessibilityWatchdog
         private set
     lateinit var voiceEngine: BulletproofBanglaVoiceEngine
         private set
@@ -69,8 +76,28 @@ class OperatorContainer private constructor(context: Context) {
             onEmergencyStop = { reason ->
                 taskRunner.stopEverything(reason)
                 liveSessionManager.stopLiveCall()
+            },
+            hardwareController = hardwareController,
+            customerReplyManager = customerReplyManager,
+            macroRecorder = macroRecorder
+        )
+
+        customerReplyManager.onSpeakAnnouncement = { announcement ->
+            voiceEngine.speakLoud(announcement)
+        }
+
+        accessibilityWatchdog = AccessibilityWatchdog(
+            context = appContext,
+            preferences = preferences,
+            onSpeakNotice = { notice ->
+                if (preferences.settings.value.alwaysAwakeEnabled) {
+                    voiceEngine.speakLoud(notice)
+                }
             }
         )
+        if (preferences.settings.value.accessibilityWatchdogEnabled) {
+            accessibilityWatchdog.startMonitoring()
+        }
 
         liveSessionManager = GeminiLiveSessionManager(
             context = appContext,

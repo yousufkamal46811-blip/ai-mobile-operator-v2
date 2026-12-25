@@ -34,6 +34,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,7 +85,9 @@ fun CustomerOrdersScreen(
     onDeleteProduct: (Long) -> Unit,
     onAddRule: (keyword: String, template: String) -> Unit,
     onDeleteRule: (Long) -> Unit,
-    onTogglePackage: (String) -> Unit
+    onTogglePackage: (String) -> Unit,
+    onUpdateSettings: ((OperatorSettings) -> OperatorSettings) -> Unit = {},
+    onOpenNotificationSettings: () -> Unit = {}
 ) {
     var section by remember { mutableIntStateOf(0) } // 0: Replies, 1: Order Book, 2: Catalog & Rules
     var showAddOrder by remember { mutableStateOf(false) }
@@ -102,9 +105,76 @@ fun CustomerOrdersScreen(
             Column {
                 Text("কাস্টমার ও অর্ডার (CRM)", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    "Confirm-first Banglish রিপ্লাই • OTP/Banking SMS উপেক্ষা করা হয়",
+                    "Confirm-first বা অটো-রিপ্লাই • OTP/Banking SMS উপেক্ষা করা হয়",
                     style = MaterialTheme.typography.bodySmall
                 )
+            }
+        }
+
+        // Background Messenger & WhatsApp Auto-Operator card
+        item {
+            ObsidianCard(
+                containerColor = ObsidianSurfaceHigh,
+                borderColor = if (settings.bgAutoOperatorEnabled) EmeraldReady.copy(alpha = 0.55f) else CyanAccent.copy(alpha = 0.25f)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("💬 ব্যাকগ্রাউন্ড মেসেজ অটো-রিপ্লাই", style = MaterialTheme.typography.titleSmall)
+                        Text("WhatsApp, Messenger ও Telegram ব্যাকগ্রাউন্ডে পড়বে", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                    Switch(
+                        checked = settings.bgAutoOperatorEnabled,
+                        onCheckedChange = { checked ->
+                            onUpdateSettings { it.copy(bgAutoOperatorEnabled = checked) }
+                        },
+                        modifier = Modifier.testTag("bg_auto_operator_switch")
+                    )
+                }
+                if (settings.bgAutoOperatorEnabled) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("ভয়েসে পড়ে শোনাও (Voice Announce)", style = MaterialTheme.typography.bodySmall)
+                            Text("নতুন মেসেজ এলে জিনি মুখে পড়ে শোনাবে", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        }
+                        Switch(
+                            checked = settings.bgVoiceAnnounceEnabled,
+                            onCheckedChange = { checked ->
+                                onUpdateSettings { it.copy(bgVoiceAnnounceEnabled = checked) }
+                            }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("স্মার্ট অটো-রিপ্লাই (Training Brain)", style = MaterialTheme.typography.bodySmall)
+                            Text("Quiet Hours বাদে সরাসরি রিপ্লাই পাঠাবে ও লগ রাখবে", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        }
+                        Switch(
+                            checked = settings.bgAutoReplyEnabled,
+                            onCheckedChange = { checked ->
+                                onUpdateSettings { it.copy(bgAutoReplyEnabled = checked) }
+                            }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenNotificationSettings,
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Text("Notification Access সেটিংস খুলুন", color = CyanAccent)
+                    }
+                }
             }
         }
 

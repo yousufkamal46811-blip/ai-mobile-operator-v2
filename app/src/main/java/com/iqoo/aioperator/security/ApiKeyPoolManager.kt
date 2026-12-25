@@ -234,8 +234,14 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
 
     companion object {
         const val DEFAULT_COOLDOWN_MS = 60_000L
-        // Matches tokens starting with AIza with total length 25..64 (covers AIza[A-Za-z0-9_-]{25,60} and shorter 25+ char keys)
-        private val GEMINI_KEY_REGEX = Regex("""AIza[A-Za-z0-9_-]{21,60}""")
+        // Supports classic AIza... keys and newer AQ.... keys (dots, underscores, hyphens, up to 140 chars).
+        private val GEMINI_KEY_REGEX = Regex("""(?:AIza[A-Za-z0-9_-]{20,80}|AQ\.[A-Za-z0-9._-]{20,140})""")
+        private val KEY_BOUNDARY_SPLIT = Regex("""(?=AIza)|(?=AQ\.)""")
+
+        fun isBearerFormat(token: String): Boolean {
+            val t = token.trim()
+            return t.startsWith("ya29.") || t.startsWith("AQ.")
+        }
 
         fun maskKey(key: String): String {
             val clean = key.trim()
@@ -246,23 +252,35 @@ class ApiKeyPoolManager(initialKeys: List<String> = emptyList()) {
             }
         }
 
-        fun extractKeysFromBulkText(rawText: String): List<String> {
+        fun extractKeysFromBulkText(rawText: String, allowSingleFallback: Boolean = false): List<String> {
             val normalized = rawText
                 .replace("\"", " ")
                 .replace("'", " ")
                 .replace("`", " ")
                 .replace(",", " ")
                 .replace(";", " ")
+                .replace(Regex("""[\r\n\t]+"""), " ")
                 .trim()
             if (normalized.isEmpty()) return emptyList()
             val results = mutableListOf<String>()
-            // Split even back-to-back pasted tokens using positive lookahead (?=AIza)
-            normalized.split(Regex("""(?=AIza)""")).forEach { segment ->
-                GEMINI_KEY_REGEX.findAll(segment).forEach { match ->
-                    val token = match.value.trim()
-                    if (token.length in 25..64) {
-                        results.add(token)
+            // Split even back-to-back pasted tokens using positive lookahead (?=AIza)|(?=AQ\.)
+            normalized.split(Regex("""\s+""")).forEach { chunk ->
+                if (chunk.isBlank()) return@forEach
+                chunk.split(KEY_BOUNDARY_SPLIT).forEach { segment ->
+                    val segTrim = segment.trim()
+                    if (segTrim.isEmpty()) return@forEach
+                    GEMINI_KEY_REGEX.findAll(segTrim).forEach { match ->
+                        val token = match.value.trim()
+                        if (token.isNotEmpty()) {
+                            results.add(token)
+                        }
                     }
+                }
+            }
+            if (results.isEmpty() && allowSingleFallback) {
+                val single = normalized.trim()
+                if (single.length >= 25 && !single.any { it.isWhitespace() }) {
+                    results.add(single)
                 }
             }
             return results.distinct()

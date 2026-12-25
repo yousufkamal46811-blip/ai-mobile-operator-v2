@@ -24,7 +24,10 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -52,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.iqoo.aioperator.memory.AgentMemoryItem
 import com.iqoo.aioperator.memory.MemoryCategory
+import com.iqoo.aioperator.memory.RecordedMacroStep
 import com.iqoo.aioperator.ui.theme.AmberWarn
 import com.iqoo.aioperator.ui.theme.CrimsonStop
 import com.iqoo.aioperator.ui.theme.CyanAccent
@@ -76,7 +80,18 @@ fun TrainingBrainScreen(
     onExportJson: () -> String,
     onImportJson: (String) -> Int,
     onCopyText: (String) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    macroRecording: Boolean = false,
+    macroSteps: List<RecordedMacroStep> = emptyList(),
+    macroPendingSaveDialog: Boolean = false,
+    onStartMacroRecording: () -> Unit = {},
+    onStopMacroRecording: () -> Unit = {},
+    onDismissMacroSave: () -> Unit = {},
+    onClearMacroDraft: () -> Unit = {},
+    onUpdateMacroStep: (Int, RecordedMacroStep) -> Unit = { _, _ -> },
+    onDeleteMacroStep: (Int) -> Unit = {},
+    onSaveMacroWorkflow: (title: String, trigger: String) -> Unit = { _, _ -> },
+    onReplayMacro: (AgentMemoryItem) -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedFilter by remember { mutableStateOf<MemoryCategory?>(null) }
@@ -154,6 +169,80 @@ fun TrainingBrainScreen(
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("নতুন নিয়ম / শর্টকাট")
+                    }
+                }
+            }
+        }
+
+        // Watch & Learn Action Macro Recorder Card
+        item {
+            ObsidianCard(
+                containerColor = ObsidianSurfaceHigh,
+                borderColor = if (macroRecording) CrimsonStop.copy(alpha = 0.7f) else IndigoAccent.copy(alpha = 0.45f)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("🎥 দেখিয়ে শেখান (Action Macro)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = if (macroRecording) {
+                                "রেকর্ড হচ্ছে... (${macroSteps.size} ধাপ)। অন্য অ্যাপে কাজ শেষে থামান।"
+                            } else if (macroSteps.isNotEmpty()) {
+                                "${macroSteps.size} টি ধাপ সেভ করার জন্য প্রস্তুত।"
+                            } else {
+                                "অ্যাপে যেকোনো কাজ করে দেখান — জিনি তা হুবহু শিখে নেবে।"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    StatusPill(
+                        label = if (macroRecording) "REC ${macroSteps.size}" else "MACRO",
+                        accent = if (macroRecording) CrimsonStop else IndigoAccent
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (macroRecording) {
+                        Button(
+                            onClick = onStopMacroRecording,
+                            colors = ButtonDefaults.buttonColors(containerColor = CrimsonStop, contentColor = TextPrimary),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("stop_macro_record_button")
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("থামান ও সেভ করুন")
+                        }
+                    } else {
+                        Button(
+                            onClick = onStartMacroRecording,
+                            colors = ButtonDefaults.buttonColors(containerColor = IndigoAccent, contentColor = TextPrimary),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("start_macro_record_button")
+                        ) {
+                            Icon(Icons.Default.FiberManualRecord, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("রেকর্ড শুরু করুন")
+                        }
+                        if (macroSteps.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = onStopMacroRecording,
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text("সেভ (${macroSteps.size})", color = CyanAccent)
+                            }
+                        }
                     }
                 }
             }
@@ -341,24 +430,106 @@ fun TrainingBrainScreen(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(
-                            onClick = { editingItem = item },
-                            modifier = Modifier.testTag("edit_memory_${item.id}")
-                        ) {
-                            Icon(Icons.Default.Edit, contentDescription = "Edit rule", tint = CyanAccent)
+                        if (item.macroSteps.isNotEmpty()) {
+                            StatusPill(label = "${item.macroSteps.size} ধাপ ম্যাক্রো", accent = IndigoAccent)
+                        } else {
+                            Spacer(Modifier.width(4.dp))
                         }
-                        IconButton(
-                            onClick = { onDeleteMemory(item.id) },
-                            modifier = Modifier.testTag("delete_memory_${item.id}")
-                        ) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete rule", tint = CrimsonStop)
+                        Row {
+                            if (item.macroSteps.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onReplayMacro(item) },
+                                    modifier = Modifier.testTag("replay_macro_${item.id}")
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = "Replay macro", tint = EmeraldReady)
+                                }
+                            }
+                            IconButton(
+                                onClick = { editingItem = item },
+                                modifier = Modifier.testTag("edit_memory_${item.id}")
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = "Edit rule", tint = CyanAccent)
+                            }
+                            IconButton(
+                                onClick = { onDeleteMemory(item.id) },
+                                modifier = Modifier.testTag("delete_memory_${item.id}")
+                            ) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete rule", tint = CrimsonStop)
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (macroPendingSaveDialog && macroSteps.isNotEmpty()) {
+        var macroTitle by remember { mutableStateOf("") }
+        var macroTrigger by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = onDismissMacroSave,
+            containerColor = ObsidianSurfaceHigh,
+            title = { Text("ম্যাক্রো ওয়ার্কফ্লো সেভ করুন", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = macroTrigger,
+                        onValueChange = { macroTrigger = it },
+                        label = { Text("বাংলা ভয়েস ট্রিগার (যেমন: স্ট্যাটাস দাও)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = macroTitle,
+                        onValueChange = { macroTitle = it },
+                        label = { Text("শিরোনাম (ঐচ্ছিক)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("রেকর্ড করা ধাপ (${macroSteps.size}):", style = MaterialTheme.typography.labelSmall, color = CyanAccent)
+                    macroSteps.take(8).forEachIndexed { idx, step ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            OutlinedTextField(
+                                value = step.text.ifBlank { step.shortLabel() },
+                                onValueChange = { edited ->
+                                    onUpdateMacroStep(idx, step.copy(text = edited))
+                                },
+                                label = { Text("${idx + 1}. ${step.actionType}") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { onDeleteMacroStep(idx) }) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "ধাপ মুছুন", tint = CrimsonStop)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveMacroWorkflow(
+                            macroTitle.ifBlank { macroTrigger.ifBlank { "ম্যাক্রো ${macroSteps.size} ধাপ" } },
+                            macroTrigger.ifBlank { macroTitle }
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = ObsidianBg)
+                ) { Text("সেভ করুন") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = onClearMacroDraft) { Text("বাতিল", color = CrimsonStop) }
+                    TextButton(onClick = onDismissMacroSave) { Text("পরে", color = TextSecondary) }
+                }
+            }
+        )
     }
 
     if (showCreateDialog) {

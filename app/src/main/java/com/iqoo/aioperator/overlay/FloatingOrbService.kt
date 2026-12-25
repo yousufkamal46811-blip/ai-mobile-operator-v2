@@ -46,6 +46,7 @@ class FloatingOrbService : LifecycleService() {
     private var rootView: LinearLayout? = null
     private var statusPill: TextView? = null
     private var continueBtn: Button? = null
+    private var saveMacroBtn: Button? = null
     private var stopBtn: Button? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var isExpanded = true
@@ -212,6 +213,36 @@ class FloatingOrbService : LifecycleService() {
         }
         continueBtn = resume
 
+        val saveMacro = Button(this).apply {
+            text = "💾 সেভ"
+            textSize = 10f
+            isAllCaps = false
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#05070A"))
+            setPadding(dp(10), 0, dp(10), 0)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#00E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(32)
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                val c = OperatorContainer.getOrNull(applicationContext)
+                c?.macroRecorder?.stopRecording(openSaveDialog = true)
+                val openIntent = Intent(this@FloatingOrbService, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra("open_tab", "TRAINING")
+                }
+                runCatching { startActivity(openIntent) }
+            }
+        }
+        saveMacroBtn = saveMacro
+
         val kill = Button(this).apply {
             text = "⏹ থামুন"
             textSize = 10f
@@ -229,9 +260,13 @@ class FloatingOrbService : LifecycleService() {
             )
             setOnClickListener {
                 val c = OperatorContainer.getOrNull(applicationContext)
-                c?.taskRunner?.stopEverything("Ghost HUD থেকে Kill-Switch চাপা হয়েছে।")
-                c?.liveSessionManager?.stopLiveCall()
-                c?.voiceEngine?.stopAll()
+                if (c?.macroRecorder?.isRecording?.value == true) {
+                    c.macroRecorder.stopRecording(openSaveDialog = true)
+                } else {
+                    c?.taskRunner?.stopEverything("Ghost HUD থেকে Kill-Switch চাপা হয়েছে।")
+                    c?.liveSessionManager?.stopLiveCall()
+                    c?.voiceEngine?.stopAll()
+                }
             }
         }
         stopBtn = kill
@@ -239,6 +274,7 @@ class FloatingOrbService : LifecycleService() {
         container.addView(orbDot)
         container.addView(pillText)
         container.addView(resume)
+        container.addView(saveMacro)
         container.addView(kill)
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -324,14 +360,28 @@ class FloatingOrbService : LifecycleService() {
                 c.taskRunner.state,
                 c.liveSessionManager.state,
                 c.voiceEngine.state,
-                c.voiceEngine.partialTranscript
-            ) { agent, live, voice, partial -> listOf(agent, live, voice, partial) }.collect { tuple ->
+                c.voiceEngine.partialTranscript,
+                c.macroRecorder.isRecording,
+                c.macroRecorder.recordedSteps
+            ) { values -> values }.collect { tuple ->
                 val agent = tuple[0] as AgentRunState
                 val live = tuple[1] as LiveSessionState
                 val voice = tuple[2] as LiveSessionState
                 val partial = tuple[3] as String
+                val isRec = tuple[4] as Boolean
+                @Suppress("UNCHECKED_CAST")
+                val recSteps = tuple[5] as List<*>
                 val pill = statusPill ?: return@collect
                 val resume = continueBtn ?: return@collect
+                val saveMacro = saveMacroBtn ?: return@collect
+
+                if (isRec) {
+                    pill.text = "🔴 রেকর্ড: ${recSteps.size} ধাপ"
+                    resume.visibility = View.GONE
+                    saveMacro.visibility = View.VISIBLE
+                    return@collect
+                }
+                saveMacro.visibility = View.GONE
 
                 when (agent) {
                     is AgentRunState.Running -> {
@@ -379,6 +429,7 @@ class FloatingOrbService : LifecycleService() {
         rootView = null
         statusPill = null
         continueBtn = null
+        saveMacroBtn = null
         stopBtn = null
     }
 

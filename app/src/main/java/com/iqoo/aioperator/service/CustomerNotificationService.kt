@@ -16,6 +16,7 @@ class CustomerNotificationService : NotificationListenerService() {
         if (prefs.isInQuietHours()) return
         if (pkg !in settings.monitoredPackages) return
         if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+        if (notification.flags and Notification.FLAG_ONGOING_EVENT != 0) return
 
         val extras = notification.extras ?: return
         val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
@@ -32,7 +33,8 @@ class CustomerNotificationService : NotificationListenerService() {
             senderName = sender,
             messageText = body,
             replyAction = replyAction,
-            remoteInput = remoteInput
+            remoteInput = remoteInput,
+            notificationKey = "${sbn.key}@${sbn.postTime}"
         )
     }
 }

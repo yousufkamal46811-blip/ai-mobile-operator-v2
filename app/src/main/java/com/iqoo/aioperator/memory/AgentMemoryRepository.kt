@@ -24,19 +24,24 @@ data class AgentMemoryItem(
     val content: String,
     val enabled: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val macroSteps: List<RecordedMacroStep> = emptyList()
 )
 
 class AgentMemoryRepository(context: Context) {
     private val appContext = context.applicationContext
     private val storageFile = File(appContext.filesDir, FILE_NAME)
+    private val navHintsFile = File(appContext.filesDir, NAV_HINTS_FILE_NAME)
     private val lock = Any()
 
     private val _memories = MutableStateFlow<List<AgentMemoryItem>>(emptyList())
     val memories: StateFlow<List<AgentMemoryItem>> = _memories.asStateFlow()
 
+    private val navHintsMap = mutableMapOf<String, MutableList<String>>()
+
     init {
         _memories.value = loadFromDisk()
+        loadNavHints()
     }
 
     /**
@@ -47,7 +52,8 @@ class AgentMemoryRepository(context: Context) {
         title: String,
         content: String,
         triggerPhrase: String = "",
-        enabled: Boolean = true
+        enabled: Boolean = true,
+        macroSteps: List<RecordedMacroStep> = emptyList()
     ): AgentMemoryItem {
         val cleanContent = content.trim()
         val cleanTrigger = triggerPhrase.trim()
@@ -64,7 +70,8 @@ class AgentMemoryRepository(context: Context) {
             title = cleanTitle,
             triggerPhrase = cleanTrigger,
             content = cleanContent,
-            enabled = enabled
+            enabled = enabled,
+            macroSteps = macroSteps
         )
         synchronized(lock) {
             val next = _memories.value + item
@@ -263,12 +270,15 @@ class AgentMemoryRepository(context: Context) {
                     put("enabled", item.enabled)
                     put("createdAt", item.createdAt)
                     put("updatedAt", item.updatedAt)
+                    if (item.macroSteps.isNotEmpty()) {
+                        put("macroSteps", RecordedMacroStep.listToJson(item.macroSteps))
+                    }
                 }
             )
         }
         return JSONObject().apply {
             put("app", "AI Mobile Operator")
-            put("schemaVersion", 1)
+            put("schemaVersion", 2)
             put("exportedAt", System.currentTimeMillis())
             put("memories", arr)
         }.toString(2)
@@ -303,7 +313,8 @@ class AgentMemoryRepository(context: Context) {
                         content = content,
                         enabled = obj.optBoolean("enabled", true),
                         createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                        updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                        updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
+                        macroSteps = RecordedMacroStep.listFromJson(obj.optJSONArray("macroSteps"))
                     )
                 )
             }
@@ -362,6 +373,9 @@ class AgentMemoryRepository(context: Context) {
                         put("enabled", item.enabled)
                         put("createdAt", item.createdAt)
                         put("updatedAt", item.updatedAt)
+                        if (item.macroSteps.isNotEmpty()) {
+                            put("macroSteps", RecordedMacroStep.listToJson(item.macroSteps))
+                        }
                     }
                 )
             }
@@ -403,7 +417,8 @@ class AgentMemoryRepository(context: Context) {
                             content = content,
                             enabled = obj.optBoolean("enabled", true),
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                            updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                            updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
+                            macroSteps = RecordedMacroStep.listFromJson(obj.optJSONArray("macroSteps"))
                         )
                     )
                 }
@@ -411,7 +426,65 @@ class AgentMemoryRepository(context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * Caches successful autonomous UI navigation hints per app package for self-healing speedups.
+     */
+    fun recordNavHint(packageName: String, summary: String) {
+        val pkg = packageName.trim()
+        val hint = summary.trim().take(120)
+        if (pkg.isBlank() || hint.isBlank()) return
+        synchronized(lock) {
+            val list = navHintsMap.getOrPut(pkg) { mutableListOf() }
+            list.remove(hint)
+            list.add(0, hint)
+            if (list.size > 10) list.subList(10, list.size).clear()
+            saveNavHintsLocked()
+        }
+    }
+
+    fun getNavHintsForApp(packageName: String): List<String> {
+        val pkg = packageName.trim()
+        if (pkg.isBlank()) return emptyList()
+        synchronized(lock) {
+            return navHintsMap[pkg]?.toList().orEmpty()
+        }
+    }
+
+    private fun saveNavHintsLocked() {
+        runCatching {
+            val root = JSONObject()
+            navHintsMap.forEach { (pkg, hints) ->
+                val arr = JSONArray()
+                hints.forEach { arr.put(it) }
+                root.put(pkg, arr)
+            }
+            val enc = VaultCrypto.encrypt(root.toString())
+            navHintsFile.writeText(if (enc.isNotBlank()) enc else "PLAIN:$root", Charsets.UTF_8)
+        }
+    }
+
+    private fun loadNavHints() {
+        if (!navHintsFile.exists()) return
+        runCatching {
+            val raw = navHintsFile.readText(Charsets.UTF_8)
+            val jsonStr = if (raw.startsWith("PLAIN:")) raw.removePrefix("PLAIN:") else VaultCrypto.decrypt(raw)
+            if (jsonStr.isBlank()) return
+            val root = JSONObject(jsonStr)
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val pkg = keys.next()
+                val arr = root.optJSONArray(pkg) ?: continue
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).takeIf { it.isNotBlank() }?.let { list.add(it) }
+                }
+                if (list.isNotEmpty()) navHintsMap[pkg] = list
+            }
+        }
+    }
+
     companion object {
         private const val FILE_NAME = "agent_memory_vault.enc"
+        private const val NAV_HINTS_FILE_NAME = "nav_hints_vault.enc"
     }
 }

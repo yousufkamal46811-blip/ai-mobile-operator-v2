@@ -34,6 +34,7 @@ class OperatorPreferences(context: Context) {
             maxSteps = prefs.getInt(KEY_MAX_STEPS, 25).coerceIn(3, 50),
             streamScreenFrames = prefs.getBoolean(KEY_STREAM_FRAMES, false),
             useHybridVoiceMode = prefs.getBoolean(KEY_USE_HYBRID_VOICE, true),
+            directAudioRecordMode = prefs.getBoolean(KEY_DIRECT_AUDIO_RECORD, false),
             safetyCheckpointEnabled = if (prefs.getBoolean(KEY_UNLOCKED_V2_MIGRATED, false)) {
                 prefs.getBoolean(KEY_SAFETY_CHECKPOINT, false)
             } else {
@@ -46,6 +47,11 @@ class OperatorPreferences(context: Context) {
             },
             handsFreeReplyConfirm = prefs.getBoolean(KEY_HANDS_FREE_CONFIRM, true),
             semiAutoFaqMode = prefs.getBoolean(KEY_SEMI_AUTO_FAQ, true),
+            bgAutoOperatorEnabled = prefs.getBoolean(KEY_BG_AUTO_OP, false),
+            bgVoiceAnnounceEnabled = prefs.getBoolean(KEY_BG_VOICE_ANNOUNCE, true),
+            bgAutoReplyEnabled = prefs.getBoolean(KEY_BG_AUTO_REPLY, false),
+            homeLauncherEnabled = prefs.getBoolean(KEY_HOME_LAUNCHER_ENABLED, false),
+            accessibilityWatchdogEnabled = prefs.getBoolean(KEY_A11Y_WATCHDOG, true),
             quietHoursEnabled = prefs.getBoolean(KEY_QUIET_ENABLED, false),
             quietStartHour = prefs.getInt(KEY_QUIET_START, 23),
             quietEndHour = prefs.getInt(KEY_QUIET_END, 7),
@@ -142,10 +148,16 @@ class OperatorPreferences(context: Context) {
             .putInt(KEY_MAX_STEPS, next.maxSteps.coerceIn(3, 50))
             .putBoolean(KEY_STREAM_FRAMES, next.streamScreenFrames)
             .putBoolean(KEY_USE_HYBRID_VOICE, next.useHybridVoiceMode)
+            .putBoolean(KEY_DIRECT_AUDIO_RECORD, next.directAudioRecordMode)
             .putBoolean(KEY_SAFETY_CHECKPOINT, next.safetyCheckpointEnabled)
             .putBoolean(KEY_UNLOCKED_V2_MIGRATED, true)
             .putBoolean(KEY_HANDS_FREE_CONFIRM, next.handsFreeReplyConfirm)
             .putBoolean(KEY_SEMI_AUTO_FAQ, next.semiAutoFaqMode)
+            .putBoolean(KEY_BG_AUTO_OP, next.bgAutoOperatorEnabled)
+            .putBoolean(KEY_BG_VOICE_ANNOUNCE, next.bgVoiceAnnounceEnabled)
+            .putBoolean(KEY_BG_AUTO_REPLY, next.bgAutoReplyEnabled)
+            .putBoolean(KEY_HOME_LAUNCHER_ENABLED, next.homeLauncherEnabled)
+            .putBoolean(KEY_A11Y_WATCHDOG, next.accessibilityWatchdogEnabled)
             .putBoolean(KEY_QUIET_ENABLED, next.quietHoursEnabled)
             .putInt(KEY_QUIET_START, next.quietStartHour)
             .putInt(KEY_QUIET_END, next.quietEndHour)
@@ -182,9 +194,15 @@ class OperatorPreferences(context: Context) {
         private const val KEY_MAX_STEPS = "max_steps"
         private const val KEY_STREAM_FRAMES = "stream_screen_frames"
         private const val KEY_USE_HYBRID_VOICE = "use_hybrid_voice"
+        private const val KEY_DIRECT_AUDIO_RECORD = "direct_audio_record_mode"
         private const val KEY_SAFETY_CHECKPOINT = "safety_checkpoint_enabled"
         private const val KEY_HANDS_FREE_CONFIRM = "hands_free_confirm"
         private const val KEY_SEMI_AUTO_FAQ = "semi_auto_faq"
+        private const val KEY_BG_AUTO_OP = "bg_auto_operator_enabled"
+        private const val KEY_BG_VOICE_ANNOUNCE = "bg_voice_announce_enabled"
+        private const val KEY_BG_AUTO_REPLY = "bg_auto_reply_enabled"
+        private const val KEY_HOME_LAUNCHER_ENABLED = "home_launcher_enabled"
+        private const val KEY_A11Y_WATCHDOG = "accessibility_watchdog_enabled"
         private const val KEY_QUIET_ENABLED = "quiet_enabled"
         private const val KEY_QUIET_START = "quiet_start"
         private const val KEY_QUIET_END = "quiet_end"
