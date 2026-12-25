@@ -5,56 +5,64 @@ import com.iqoo.aioperator.data.SomAnnotatedFrame
 object UiGuardrailScanner {
     private const val DEFAULT_SELF_PACKAGE = "com.iqoo.aioperator"
 
-    private val SENSITIVE_PACKAGES = setOf(
-        "com.bKash.customerapp",
-        "com.konasl.nagad",
-        "com.dbbl.nexuspay",
-        "com.rocket.customer",
-        "com.citybank.citytouch",
-        "com.sslwireless.upay"
+    private val IGNORED_SYSTEM_PACKAGES = setOf(
+        "com.android.systemui",
+        "com.vivo.systemui",
+        "com.google.android.inputmethod.latin",
+        "com.vivo.smartmultiwindow",
+        "com.vivo.upslide"
     )
 
-    // Strict whole-word boundary regex so normal words (e.g. "forgot", "laptop", "footprint") never false-trigger.
-    private val SENSITIVE_WORD_REGEX = Regex(
-        pattern = """\b(otp|captcha|2fa|verification code|confirm payment|bkash pin|nagad pin)\b""",
+    private val EDIT_PIN_OTP_REGEX = Regex(
+        pattern = """\b(enter pin|enter otp|pin code|otp code|verification code|2-step pin|confirm payment|bkash pin|nagad pin)\b""",
         option = RegexOption.IGNORE_CASE
     )
 
-    fun isSelfPackage(activePackage: String, selfPackage: String = DEFAULT_SELF_PACKAGE): Boolean {
+    fun isSelfOrSystemPackage(
+        activePackage: String,
+        selfPackage: String = DEFAULT_SELF_PACKAGE
+    ): Boolean {
         val pkg = activePackage.trim()
-        return pkg.isEmpty() || pkg == selfPackage || pkg == DEFAULT_SELF_PACKAGE || pkg == "com.example"
+        return pkg.isEmpty() ||
+            pkg == selfPackage ||
+            pkg == DEFAULT_SELF_PACKAGE ||
+            pkg == "com.example" ||
+            pkg in IGNORED_SYSTEM_PACKAGES
     }
 
+    /**
+     * Triggers ONLY on third-party apps when an editable password field is active
+     * OR an active EditText specifically asks for a PIN/OTP/verification code.
+     * Never triggers on non-editable text labels, app launch, our own app, or notification shade.
+     */
     fun detectCheckpointReason(
         frame: SomAnnotatedFrame,
-        selfPackage: String = DEFAULT_SELF_PACKAGE
+        selfPackage: String = DEFAULT_SELF_PACKAGE,
+        checkpointEnabled: Boolean = true
     ): String? {
-        // Never trigger Human-Checkpoint on our own app UI.
-        if (isSelfPackage(frame.activePackage, selfPackage)) {
-            return null
+        if (!checkpointEnabled) return null
+        if (isSelfOrSystemPackage(frame.activePackage, selfPackage)) return null
+
+        // 1) Editable password/PIN input field on an external app
+        val hasEditablePassword = frame.elements.any { it.password && it.editable }
+        if (hasEditablePassword) {
+            return "পাসওয়ার্ড বা পিন লেখার ঘর পাওয়া গেছে। নিরাপত্তার জন্য অনুগ্রহ করে নিজে লিখে Continue চাপুন।"
         }
 
-        if (frame.activePackage in SENSITIVE_PACKAGES) {
-            val label = frame.activePackage.substringAfterLast('.')
-            return "পেমেন্ট অ্যাপ ($label) খোলা হয়েছে। নিরাপত্তার জন্য অনুগ্রহ করে নিজেই পিন বা পেমেন্ট সম্পন্ন করুন।"
+        // 2) Active EditText explicitly asking to type an OTP/PIN/verification code
+        val sensitiveEditField = frame.elements.firstOrNull { el ->
+            el.editable && (
+                EDIT_PIN_OTP_REGEX.containsMatchIn(el.text) ||
+                    EDIT_PIN_OTP_REGEX.containsMatchIn(el.contentDescription) ||
+                    el.viewId.lowercase().let { id ->
+                        id.contains("pin_input") || id.contains("otp_input") || id.contains("password")
+                    }
+                )
+        }
+        if (sensitiveEditField != null) {
+            return "নিরাপত্তা কোড বা পিন লেখার ঘর পাওয়া গেছে। অনুগ্রহ করে নিজে পূরণ করে Continue চাপুন।"
         }
 
-        if (frame.elements.any { it.password }) {
-            return "পাসওয়ার্ড বা পিন লেখার ঘর পাওয়া গেছে। নিরাপত্তার জন্য অনুগ্রহ করে নিজে লিখে এগিয়ে যান।"
-        }
-
-        val combined = buildString {
-            frame.elements.forEach {
-                if (it.text.isNotBlank()) append(it.text).append(' ')
-                if (it.contentDescription.isNotBlank()) append(it.contentDescription).append(' ')
-            }
-        }
-
-        val match = SENSITIVE_WORD_REGEX.find(combined)
-        if (match != null) {
-            val token = match.value
-            return "নিরাপত্তা যাচাইয়ের স্ক্রিন ('$token') পাওয়া গেছে। অনুগ্রহ করে নিজে যাচাই সম্পন্ন করে Continue চাপুন।"
-        }
         return null
     }
 }

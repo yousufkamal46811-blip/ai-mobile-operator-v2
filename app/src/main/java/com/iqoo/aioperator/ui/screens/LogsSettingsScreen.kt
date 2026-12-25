@@ -17,11 +17,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,13 +45,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.iqoo.aioperator.data.AuditLogEntry
 import com.iqoo.aioperator.data.FetchedModelsResult
 import com.iqoo.aioperator.data.OperatorSettings
+import com.iqoo.aioperator.security.ApiKeyPoolStats
 import com.iqoo.aioperator.ui.theme.AmberWarn
 import com.iqoo.aioperator.ui.theme.CrimsonStop
 import com.iqoo.aioperator.ui.theme.CyanAccent
@@ -72,18 +71,21 @@ import java.util.Locale
 @Composable
 fun LogsSettingsScreen(
     settings: OperatorSettings,
+    keyPoolStats: ApiKeyPoolStats,
     auditLogs: List<AuditLogEntry>,
     fetchedModels: FetchedModelsResult?,
     modelsLoading: Boolean,
     modelWarningBanner: String?,
     onFetchLiveModels: () -> Unit,
     onDismissWarning: () -> Unit,
-    onSaveApiKey: (String) -> Unit,
+    onSaveKeysBulk: (String, Boolean) -> Unit,
+    onClearAllKeys: () -> Unit,
+    onResetKeyHealth: () -> Unit,
     onUpdateSettings: ((OperatorSettings) -> OperatorSettings) -> Unit,
     onClearLogs: () -> Unit
 ) {
-    var apiKeyInput by remember { mutableStateOf("") }
-    var showKey by remember { mutableStateOf(false) }
+    val clipboardManager = LocalClipboardManager.current
+    var bulkKeyInput by remember { mutableStateOf("") }
     var customPlannerInput by remember { mutableStateOf(settings.plannerModel) }
     var customLiveInput by remember { mutableStateOf(settings.liveModel) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
@@ -105,7 +107,7 @@ fun LogsSettingsScreen(
         item {
             Column {
                 Text("লগ ও সেটিংস", style = MaterialTheme.typography.headlineSmall)
-                Text("Encrypted API Key, Dynamic Model Picker ও Audit Log", style = MaterialTheme.typography.bodySmall)
+                Text("Unlimited API Key Pool, Hybrid বাংলা ভয়েস ও Model Picker", style = MaterialTheme.typography.bodySmall)
             }
         }
 
@@ -138,9 +140,9 @@ fun LogsSettingsScreen(
             }
         }
 
-        // API Key Card + Fetch Live Models button
+        // Unlimited Bulk Multi-Key Encrypted Vault
         item {
-            ObsidianCard(borderColor = if (settings.hasApiKey) EmeraldReady.copy(alpha = 0.55f) else AmberWarn.copy(alpha = 0.7f)) {
+            ObsidianCard(borderColor = if (keyPoolStats.ready > 0) EmeraldReady.copy(alpha = 0.55f) else AmberWarn.copy(alpha = 0.7f)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -149,52 +151,89 @@ fun LogsSettingsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Key, contentDescription = null, tint = CyanAccent)
                         Spacer(Modifier.width(8.dp))
-                        Text("Gemini API Key (AES-GCM)", style = MaterialTheme.typography.titleMedium)
+                        Text("API Key Pool Vault (AES-GCM)", style = MaterialTheme.typography.titleMedium)
                     }
                     StatusPill(
-                        label = if (settings.hasApiKey) "SAVED" else "MISSING",
-                        accent = if (settings.hasApiKey) EmeraldReady else AmberWarn
+                        label = if (keyPoolStats.total > 0) "${keyPoolStats.ready}/${keyPoolStats.total} READY" else "EMPTY",
+                        accent = if (keyPoolStats.ready > 0) EmeraldReady else AmberWarn
                     )
                 }
+
+                Spacer(Modifier.height(6.dp))
+                // Live Health Dashboard Badge
+                ObsidianCard(
+                    containerColor = ObsidianSurfaceHigh,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = "মোট কী: ${keyPoolStats.total} টি • সচল (Ready): ${keyPoolStats.ready} টি • কুলডাউন (429): ${keyPoolStats.cooldown} টি • অকার্যকর: ${keyPoolStats.dead} টি",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (keyPoolStats.ready > 0) EmeraldReady else AmberWarn
+                    )
+                }
+
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
-                    value = apiKeyInput,
-                    onValueChange = { apiKeyInput = it },
-                    label = { Text("নতুন Gemini API Key লিখুন") },
-                    singleLine = true,
-                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showKey = !showKey }) {
-                            Icon(
-                                if (showKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = "Toggle key visibility"
-                            )
-                        }
-                    },
+                    value = bulkKeyInput,
+                    onValueChange = { bulkKeyInput = it },
+                    label = { Text("১ থেকে ৫০০+ Gemini API Key পেস্ট করুন (কমা/নতুন লাইন/স্পেস)") },
+                    placeholder = { Text("AIzaSy... (স্বয়ংক্রিয়ভাবে Regex দিয়ে আলাদা ও ডিডুপ হবে)") },
+                    minLines = 3,
+                    maxLines = 6,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("api_key_input")
                 )
-                Spacer(Modifier.height(10.dp))
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        val pasted = clipboardManager.getText()?.text.orEmpty()
+                        if (pasted.isNotBlank()) {
+                            bulkKeyInput = pasted
+                            onSaveKeysBulk(pasted, true)
+                            bulkKeyInput = ""
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("bulk_paste_append_button")
+                ) {
+                    Icon(Icons.Default.ContentPaste, contentDescription = null, tint = CyanAccent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("📋 বাল্ক পেস্ট ও যোগ করুন (Append Keys)", color = CyanAccent)
+                }
+
+                Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
-                            onSaveApiKey(apiKeyInput)
-                            apiKeyInput = ""
+                            onSaveKeysBulk(bulkKeyInput, false)
+                            bulkKeyInput = ""
                         },
-                        enabled = apiKeyInput.isNotBlank(),
+                        enabled = bulkKeyInput.isNotBlank(),
                         colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = ObsidianBg),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
                             .testTag("save_api_key_button")
-                    ) { Text("এনক্রিপ্ট ও সেভ") }
+                    ) { Text("💾 এনক্রিপ্ট ও সেভ") }
                     OutlinedButton(
-                        onClick = { onSaveApiKey("") },
-                        modifier = Modifier.height(48.dp)
-                    ) { Text("মুছুন", color = CrimsonStop) }
+                        onClick = onClearAllKeys,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("clear_all_keys_button")
+                    ) { Text("🗑️ সব মুছুন", color = CrimsonStop) }
                 }
-                Spacer(Modifier.height(10.dp))
+
+                if (keyPoolStats.cooldown > 0 || keyPoolStats.dead > 0) {
+                    TextButton(onClick = onResetKeyHealth) {
+                        Text("🔄 কুলডাউন ও অকার্যকর কী রিসেট করুন", color = CyanAccent)
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = onFetchLiveModels,
                     enabled = !modelsLoading,
@@ -218,18 +257,53 @@ fun LogsSettingsScreen(
                     }
                 }
                 if (fetchedModels?.errorMessage != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        fetchedModels.errorMessage,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CrimsonStop
-                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(fetchedModels.errorMessage, style = MaterialTheme.typography.labelSmall, color = CrimsonStop)
                 } else if (fetchedModels != null) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         "✓ অ্যাকাউন্ট থেকে ${fetchedModels.plannerModels.size} টি Planner ও ${fetchedModels.liveModels.size} টি Live Bidi মডেল লোড হয়েছে।",
                         style = MaterialTheme.typography.labelSmall,
                         color = EmeraldReady
+                    )
+                }
+            }
+        }
+
+        // Voice Engine & Safety Checkpoint Toggles
+        item {
+            ObsidianCard {
+                Text("ভয়েস ও নিরাপত্তা কন্ট্রোল", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("নির্ভুল বাংলা ভয়েস মোড (Hybrid STT + Gemini + TTS)", style = MaterialTheme.typography.bodyMedium)
+                        Text("iQOO/OriginOS-এ প্রস্তাবিত — নিরবচ্ছিন্ন শোনা ও লাউডস্পিকার উত্তর", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = settings.useHybridVoiceMode,
+                        onCheckedChange = { checked -> onUpdateSettings { it.copy(useHybridVoiceMode = checked) } },
+                        modifier = Modifier.testTag("toggle_hybrid_voice")
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("নিরাপত্তা পজ গার্ড (Human Checkpoint)", style = MaterialTheme.typography.bodyMedium)
+                        Text("শুধুমাত্র থার্ড-পার্টি অ্যাপের পাসওয়ার্ড/PIN ইনপুট ঘরে পজ হবে", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = settings.safetyCheckpointEnabled,
+                        onCheckedChange = { checked -> onUpdateSettings { it.copy(safetyCheckpointEnabled = checked) } },
+                        modifier = Modifier.testTag("toggle_safety_checkpoint")
                     )
                 }
             }
@@ -253,7 +327,7 @@ fun LogsSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Autonomous Planner / Vision Model", style = MaterialTheme.typography.titleMedium)
-                    StatusPill(label = "FALLBACK: ${settings.plannerFallbackModel}", accent = IndigoAccent)
+                    StatusPill(label = "FB: ${settings.plannerFallbackModel}", accent = IndigoAccent)
                 }
                 Text(
                     "Active: ${settings.plannerModel}",
@@ -268,9 +342,7 @@ fun LogsSettingsScreen(
                     plannerChoices.take(18).forEach { (modelId, label) ->
                         FilterChip(
                             selected = settings.plannerModel == modelId,
-                            onClick = {
-                                onUpdateSettings { it.copy(plannerModel = modelId) }
-                            },
+                            onClick = { onUpdateSettings { it.copy(plannerModel = modelId) } },
                             label = { Text(label, maxLines = 1) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = IndigoAccent.copy(alpha = 0.28f),
@@ -326,7 +398,7 @@ fun LogsSettingsScreen(
             ObsidianCard {
                 Text("Live Voice Model (WebSocket Bidi)", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Active: ${settings.liveModel}",
+                    "Active: ${settings.liveModel} • No-ping drop fix active",
                     style = MaterialTheme.typography.labelSmall,
                     color = CyanAccent
                 )
@@ -338,9 +410,7 @@ fun LogsSettingsScreen(
                     liveChoices.take(12).forEach { (modelId, label) ->
                         FilterChip(
                             selected = settings.liveModel == modelId,
-                            onClick = {
-                                onUpdateSettings { it.copy(liveModel = modelId) }
-                            },
+                            onClick = { onUpdateSettings { it.copy(liveModel = modelId) } },
                             label = { Text(label, maxLines = 1) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = CyanAccent.copy(alpha = 0.2f),

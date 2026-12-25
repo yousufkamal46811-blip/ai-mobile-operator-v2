@@ -224,9 +224,9 @@ fun LiveAgentScreen(
                                 }
                             )
                             Text(
-                                text = "Bidi Live WS",
+                                text = if (settings.useHybridVoiceMode) "HYBRID BN STT+TTS" else "LIVE BI-DI WS",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = TextSecondary
+                                color = if (settings.useHybridVoiceMode) EmeraldReady else CyanAccent
                             )
                         }
 

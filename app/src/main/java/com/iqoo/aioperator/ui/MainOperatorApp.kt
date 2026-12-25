@@ -108,6 +108,7 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
         val modelsLoading by viewModel.modelsLoading.collectAsStateWithLifecycle()
         val plannerWarning by viewModel.plannerModelWarning.collectAsStateWithLifecycle()
         val liveWarning by viewModel.liveModelWarning.collectAsStateWithLifecycle()
+        val keyPoolStats by viewModel.keyPoolStats.collectAsStateWithLifecycle()
         val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
         val lifecycleOwner = LocalLifecycleOwner.current
@@ -297,13 +298,16 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
 
                                 4 -> LogsSettingsScreen(
                                     settings = settings,
+                                    keyPoolStats = keyPoolStats,
                                     auditLogs = auditLogs,
                                     fetchedModels = fetchedModels,
                                     modelsLoading = modelsLoading,
                                     modelWarningBanner = liveWarning ?: plannerWarning,
                                     onFetchLiveModels = viewModel::fetchLiveModels,
                                     onDismissWarning = viewModel::dismissModelWarnings,
-                                    onSaveApiKey = viewModel::saveApiKey,
+                                    onSaveKeysBulk = viewModel::saveApiKeysBulk,
+                                    onClearAllKeys = viewModel::clearAllApiKeys,
+                                    onResetKeyHealth = viewModel::resetKeyPoolHealth,
                                     onUpdateSettings = viewModel::updateSettings,
                                     onClearLogs = viewModel::clearLogs
                                 )

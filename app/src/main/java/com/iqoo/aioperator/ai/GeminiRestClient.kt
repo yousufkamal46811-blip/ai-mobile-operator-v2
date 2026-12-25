@@ -8,6 +8,7 @@ import com.iqoo.aioperator.data.PlannerAction
 import com.iqoo.aioperator.data.ProductItem
 import com.iqoo.aioperator.data.SomAnnotatedFrame
 import com.iqoo.aioperator.data.VisionOcrResult
+import com.iqoo.aioperator.security.ApiKeyPoolManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,16 +22,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-class GeminiRestClient {
+class GeminiRestClient(
+    private val keyPool: ApiKeyPoolManager
+) {
     companion object {
         const val BANGLA_SYSTEM_INSTRUCTION =
             "তুমি একজন দক্ষ, ভদ্র ও বুদ্ধিমান ব্যক্তিগত এআই সহকারী। সবসময় প্রমিত, শুদ্ধ, স্বাভাবিক ও শ্রুতিমধুর বাংলাদেশি বাংলায় সংক্ষেপে কথা বলবে এবং লিখবে। আক্ষরিক বা যান্ত্রিক অনুবাদ, ভুল বানান, কিংবা হিন্দি/অস্বাভাবিক টান পরিহার করবে। কাস্টমারদের রিপ্লাই দেওয়ার সময় বিনয়ী ও পেশাদার ভাষা ব্যবহার করবে (যেমন: 'জি ভাইয়া/আপু, এটি স্টকে আছে। ডেলিভারি চার্জসহ মোট দাম পড়বে...')। টেকনিক্যাল শব্দগুলো স্বাভাবিক বাংলা কথার মতো সহজ রাখবে।"
+        private const val MAX_KEY_RETRIES = 6
     }
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(18, TimeUnit.SECONDS)
+        .readTimeout(38, TimeUnit.SECONDS)
+        .writeTimeout(18, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -42,98 +46,121 @@ class GeminiRestClient {
         _lastModelWarning.value = null
     }
 
-    suspend fun fetchAvailableModels(apiKey: String): FetchedModelsResult = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isBlank()) {
-            return@withContext FetchedModelsResult(errorMessage = "প্রথমে Gemini API Key সেভ করুন।")
-        }
+    suspend fun fetchAvailableModels(): FetchedModelsResult = withContext(Dispatchers.IO) {
+        val tried = mutableSetOf<String>()
+        var lastError: String? = null
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$cleanKey&pageSize=100"
-        val req = Request.Builder().url(url).get().build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val apiMsg = parseApiErrorMessage(body)
-                    return@use FetchedModelsResult(
-                        errorMessage = "HTTP ${resp.code}: ${apiMsg.ifBlank { "Model list লোড করা যায়নি।" }}"
-                    )
-                }
-
-                val root = JSONObject(body)
-                val models = root.optJSONArray("models") ?: JSONArray()
-                val plannerList = mutableListOf<String>()
-                val liveList = mutableListOf<String>()
-
-                for (i in 0 until models.length()) {
-                    val m = models.optJSONObject(i) ?: continue
-                    val fullName = m.optString("name").trim() // e.g. "models/gemini-3-flash-preview"
-                    if (fullName.isBlank()) continue
-                    val shortName = fullName.removePrefix("models/")
-                    val methodsJson = m.optJSONArray("supportedGenerationMethods") ?: JSONArray()
-                    val methods = (0 until methodsJson.length()).map { methodsJson.optString(it) }
-
-                    val lower = shortName.lowercase()
-                    val isBidi = methods.any { it.equals("bidiGenerateContent", ignoreCase = true) } ||
-                        lower.contains("live") ||
-                        lower.contains("native-audio")
-                    val isGenerate = methods.any { it.equals("generateContent", ignoreCase = true) }
-
-                    if (isBidi) {
-                        liveList.add(fullName)
-                    }
-                    if (isGenerate && lower.contains("gemini") && !lower.contains("embedding") && !lower.contains("imagen")) {
-                        plannerList.add(shortName)
-                    }
-                }
-
-                FetchedModelsResult(
-                    plannerModels = plannerList.distinct().sortedBy(::plannerSortRank),
-                    liveModels = liveList.distinct().sortedBy(::liveSortRank),
-                    errorMessage = if (plannerList.isEmpty() && liveList.isEmpty()) {
-                        "এই API Key-তে কোনো সামঞ্জস্যপূর্ণ Gemini মডেল পাওয়া যায়নি।"
-                    } else null
+        repeat(MAX_KEY_RETRIES) {
+            val apiKey = keyPool.acquireNextHealthyKey(tried)
+                ?: return@withContext FetchedModelsResult(
+                    errorMessage = lastError ?: "প্রথমে অন্তত একটি Gemini API Key সেভ করুন।"
                 )
+            tried.add(apiKey)
+
+            val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey&pageSize=100"
+            val req = Request.Builder().url(url).get().build()
+
+            val result = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val apiMsg = parseApiErrorMessage(body)
+                        when {
+                            resp.code == 429 || resp.code == 503 -> keyPool.reportRateLimit(apiKey)
+                            resp.code == 400 || resp.code == 403 -> keyPool.reportInvalidKey(apiKey)
+                        }
+                        lastError = "HTTP ${resp.code}: ${apiMsg.ifBlank { "Model list লোড হয়নি" }}"
+                        return@use null
+                    }
+                    keyPool.reportSuccess(apiKey)
+                    parseModelsResponse(body)
+                }
+            }.getOrElse { err ->
+                lastError = "নেটওয়ার্ক ত্রুটি: ${err.localizedMessage ?: "Unknown"}"
+                null
             }
-        }.getOrElse { err ->
-            FetchedModelsResult(errorMessage = "নেটওয়ার্ক ত্রুটি: ${err.localizedMessage ?: "Unknown error"}")
+
+            if (result != null) return@withContext result
         }
+
+        FetchedModelsResult(errorMessage = lastError ?: "মডেল তালিকা লোড করা যায়নি।")
+    }
+
+    private fun parseModelsResponse(body: String): FetchedModelsResult {
+        val root = JSONObject(body)
+        val models = root.optJSONArray("models") ?: JSONArray()
+        val plannerList = mutableListOf<String>()
+        val liveList = mutableListOf<String>()
+
+        for (i in 0 until models.length()) {
+            val m = models.optJSONObject(i) ?: continue
+            val fullName = m.optString("name").trim()
+            if (fullName.isBlank()) continue
+            val shortName = fullName.removePrefix("models/")
+            val methodsJson = m.optJSONArray("supportedGenerationMethods") ?: JSONArray()
+            val methods = (0 until methodsJson.length()).map { methodsJson.optString(it) }
+
+            val lower = shortName.lowercase()
+            // Strictly exclude transcribe-only models from Live Bidi Voice!
+            val isTranscribeOnly = lower.contains("transcribe") && !lower.contains("native-audio") && !lower.contains("duplex")
+            val isBidi = !isTranscribeOnly && (
+                methods.any { it.equals("bidiGenerateContent", ignoreCase = true) } ||
+                    lower.contains("native-audio") ||
+                    lower.contains("duplex") ||
+                    lower.contains("live")
+                )
+            val isGenerate = methods.any { it.equals("generateContent", ignoreCase = true) }
+
+            if (isBidi) {
+                liveList.add(fullName)
+            }
+            if (isGenerate && lower.contains("gemini") &&
+                !lower.contains("embedding") && !lower.contains("imagen") && !lower.contains("tts")
+            ) {
+                plannerList.add(shortName)
+            }
+        }
+
+        return FetchedModelsResult(
+            plannerModels = plannerList.distinct().sortedBy(::plannerSortRank),
+            liveModels = liveList.distinct().sortedBy(::liveSortRank),
+            errorMessage = if (plannerList.isEmpty() && liveList.isEmpty()) {
+                "এই API Key-তে কোনো সামঞ্জস্যপূর্ণ Gemini মডেল পাওয়া যায়নি।"
+            } else null
+        )
     }
 
     private fun plannerSortRank(modelId: String): Int {
         val m = modelId.lowercase()
         val majorRank = when {
-            m.startsWith("gemini-3.1") -> 0
+            m.startsWith("gemini-3.5") -> 0
+            m.startsWith("gemini-3.1") -> 5
             m.startsWith("gemini-3") -> 10
             m.startsWith("gemini-2.5") -> 20
             m.startsWith("gemini-2.0") -> 30
-            m.startsWith("gemini-1.5") -> 40
             else -> 50
         }
         val tierRank = when {
-            m.contains("pro") -> 0
-            m.contains("flash") && !m.contains("lite") -> 2
-            m.contains("flash-lite") -> 4
+            m.contains("flash-lite") -> 0
+            m.contains("pro") -> 1
+            m.contains("flash") -> 2
             else -> 6
         }
-        val previewBias = if (m.contains("preview") || m.contains("exp")) 0 else 1
-        return majorRank + tierRank + previewBias
+        return majorRank + tierRank
     }
 
     private fun liveSortRank(modelFullName: String): Int {
         val m = modelFullName.lowercase()
         return when {
-            m.contains("gemini-3") -> 0
+            m.contains("gemini-3") && (m.contains("native-audio") || m.contains("duplex")) -> 0
             m.contains("gemini-2.5") && m.contains("native-audio") -> 1
-            m.contains("gemini-2.5") -> 2
-            m.contains("gemini-2.0") -> 3
+            m.contains("duplex") -> 2
+            m.contains("live") -> 3
             else -> 4
         }
     }
 
     suspend fun planNextAction(
-        apiKey: String,
         model: String,
         goal: String,
         stepIndex: Int,
@@ -157,7 +184,7 @@ class GeminiRestClient {
               "thoughtBangla": "সংক্ষিপ্ত, স্বাভাবিক ও শুদ্ধ বাংলায় বর্তমান ধাপের বিবরণ",
               "spokenSummary": "কাজ শেষ হলে বা ব্যবহারকারীর সাহায্য লাগলে ভদ্র ও সহজ বাংলায় সংক্ষিপ্ত সারসংক্ষেপ"
             }
-            Safety rules: Never enter OTP, PIN, passwords, or confirm payments. If such a screen appears on a third-party app, return ASK_USER.
+            Safety rules: Never enter passwords or PINs on third-party apps.
         """.trimIndent()
 
         val userPrompt = buildString {
@@ -174,8 +201,7 @@ class GeminiRestClient {
             appendLine("ELEMENTS_JSON: $compactNodes")
         }
 
-        val outcome = callGenerateContentWithFallback(
-            apiKey = apiKey,
+        val outcome = callWithRotationAndModelFallback(
             primaryModel = model,
             fallbackModel = fallbackModel,
             systemInstruction = systemPrompt,
@@ -186,8 +212,8 @@ class GeminiRestClient {
         if (outcome.text == null) {
             return@withContext PlannerAction(
                 action = "ASK_USER",
-                thoughtBangla = outcome.errorMessage ?: "Gemini রেসপন্স পাওয়া যায়নি। API Key বা Model ID চেক করুন।",
-                spokenSummary = "মডেল রেসপন্স পাওয়া যায়নি। সেটিংস ট্যাবে মডেল বা API Key চেক করুন।"
+                thoughtBangla = outcome.errorMessage ?: "মডেল রেসপন্স পাওয়া যায়নি। API Key Pool চেক করুন।",
+                spokenSummary = "মডেল রেসপন্স পাওয়া যায়নি। অনুগ্রহ করে সেটিংস ট্যাবে API Key Pool যাচাই করুন।"
             )
         }
 
@@ -195,19 +221,18 @@ class GeminiRestClient {
     }
 
     suspend fun analyzeImageOcr(
-        apiKey: String,
         model: String,
         jpegBytes: ByteArray,
         targetLang: String = "Bangla",
         fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
     ): VisionOcrResult = withContext(Dispatchers.IO) {
         val systemPrompt = """
+            $BANGLA_SYSTEM_INSTRUCTION
             Extract all readable text accurately, translate it into natural $targetLang (or English if already in Bangla), and summarize key points in 2-3 lines.
             Return STRICT JSON: {"rawText":"...","translation":"...","summary":"..."}
         """.trimIndent()
 
-        val outcome = callGenerateContentWithFallback(
-            apiKey = apiKey,
+        val outcome = callWithRotationAndModelFallback(
             primaryModel = model,
             fallbackModel = fallbackModel,
             systemInstruction = systemPrompt,
@@ -217,8 +242,8 @@ class GeminiRestClient {
         )
         val raw = outcome.text ?: return@withContext VisionOcrResult(
             rawText = "",
-            translation = outcome.errorMessage ?: "Gemini API Key সেট করা নেই বা সংযোগ পাওয়া যায়নি।",
-            summary = "Settings ট্যাব থেকে API Key বা Working Model চেক করে আবার চেষ্টা করুন।",
+            translation = outcome.errorMessage ?: "Gemini API Key সেট করা নেই বা সব কী কুলডাউনে আছে।",
+            summary = "সেটিংস ট্যাবে API Key Pool ও মডেল যাচাই করুন।",
             source = "Error"
         )
 
@@ -236,7 +261,6 @@ class GeminiRestClient {
     }
 
     suspend fun draftBanglishReply(
-        apiKey: String,
         model: String,
         senderName: String,
         customerMessage: String,
@@ -251,10 +275,9 @@ class GeminiRestClient {
             appendLine("কাস্টমার ($senderName) লিখেছেন: \"$customerMessage\"")
             if (!ruleHint.isNullOrBlank()) appendLine("সাজেস্ট করা টেমপ্লেট: $ruleHint")
             if (catalogText.isNotBlank()) appendLine("প্রোডাক্ট ক্যাটালগ:\n$catalogText")
-            appendLine("উপরের তথ্যের ভিত্তিতে কাস্টমারকে পাঠানোর জন্য ১-২ বাক্যে বিনয়ী, পেশাদার ও স্বাভাবিক বাংলাদেশি বাংলায় একটি রিপ্লাই লিখুন। কখনো OTP বা পাসওয়ার্ড চাইবেন না।")
+            appendLine("১-২ বাক্যে বিনয়ী, পেশাদার ও স্বাভাবিক বাংলাদেশি বাংলায় একটি রিপ্লাই লিখুন। কখনো OTP বা পাসওয়ার্ড চাইবেন না।")
         }
-        val outcome = callGenerateContentWithFallback(
-            apiKey = apiKey,
+        val outcome = callWithRotationAndModelFallback(
             primaryModel = model,
             fallbackModel = fallbackModel,
             systemInstruction = BANGLA_SYSTEM_INSTRUCTION,
@@ -268,17 +291,15 @@ class GeminiRestClient {
     }
 
     suspend fun transformClipboard(
-        apiKey: String,
         model: String,
         mergedText: String,
         instruction: String,
         fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
     ): String = withContext(Dispatchers.IO) {
-        val outcome = callGenerateContentWithFallback(
-            apiKey = apiKey,
+        val outcome = callWithRotationAndModelFallback(
             primaryModel = model,
             fallbackModel = fallbackModel,
-            systemInstruction = "You clean, combine, format, or translate multi-clipboard snippets accurately without inventing facts.",
+            systemInstruction = "$BANGLA_SYSTEM_INSTRUCTION Clean, combine, format, or translate multi-clipboard snippets accurately without inventing facts.",
             textPrompt = "Instruction: $instruction\n\nContent:\n$mergedText",
             jpegBytes = null,
             jsonMode = false
@@ -287,13 +308,11 @@ class GeminiRestClient {
     }
 
     suspend fun askFallbackVoiceReply(
-        apiKey: String,
         model: String,
         userText: String,
         fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
     ): String = withContext(Dispatchers.IO) {
-        val outcome = callGenerateContentWithFallback(
-            apiKey = apiKey,
+        val outcome = callWithRotationAndModelFallback(
             primaryModel = model,
             fallbackModel = fallbackModel,
             systemInstruction = "$BANGLA_SYSTEM_INSTRUCTION সর্বোচ্চ ১-২টি সহজ ও শ্রুতিমধুর বাক্যে উত্তর দাও এবং কোনো মার্কডাউন চিহ্ন ব্যবহার করবে না।",
@@ -302,7 +321,7 @@ class GeminiRestClient {
             jsonMode = false
         )
         outcome.text?.trim().orEmpty().ifBlank {
-            outcome.errorMessage ?: "এই মুহূর্তে সংযোগ পাওয়া যাচ্ছে না। অনুগ্রহ করে সেটিংস ট্যাবে Gemini API Key যাচাই করুন।"
+            outcome.errorMessage ?: "এই মুহূর্তে সংযোগ পাওয়া যাচ্ছে না। অনুগ্রহ করে সেটিংস ট্যাবে API Key Pool যাচাই করুন।"
         }
     }
 
@@ -312,8 +331,7 @@ class GeminiRestClient {
         val errorMessage: String? = null
     )
 
-    private fun callGenerateContentWithFallback(
-        apiKey: String,
+    private fun callWithRotationAndModelFallback(
         primaryModel: String,
         fallbackModel: String,
         systemInstruction: String,
@@ -321,37 +339,72 @@ class GeminiRestClient {
         jpegBytes: ByteArray?,
         jsonMode: Boolean
     ): GenerateOutcome {
-        if (apiKey.isBlank()) {
-            return GenerateOutcome(null, primaryModel, "Gemini API Key সেট করা নেই।")
+        if (keyPool.getAllKeys().isEmpty()) {
+            return GenerateOutcome(null, primaryModel, "কোনো Gemini API Key সেভ করা নেই।")
         }
 
-        val candidates = listOf(primaryModel, fallbackModel, OperatorSettings.FALLBACK_PLANNER_MODEL)
+        val modelCandidates = listOf(
+            primaryModel,
+            fallbackModel,
+            OperatorSettings.FALLBACK_PLANNER_MODEL,
+            "gemini-2.5-flash"
+        )
             .map { it.trim().removePrefix("models/") }
             .filter { it.isNotBlank() }
             .distinct()
 
         var lastError: String? = null
-        candidates.forEachIndexed { idx, candidate ->
-            val res = executeGenerateContent(
-                apiKey = apiKey,
-                model = candidate,
-                systemInstruction = systemInstruction,
-                textPrompt = textPrompt,
-                jpegBytes = jpegBytes,
-                jsonMode = jsonMode
-            )
-            if (res.text != null) {
-                if (idx > 0 && lastError != null) {
-                    _lastModelWarning.value = "$lastError → স্বয়ংক্রিয়ভাবে '$candidate' ব্যবহার করা হয়েছে।"
+        modelCandidates.forEachIndexed { mIdx, modelId ->
+            val triedKeys = mutableSetOf<String>()
+            var modelUnavailable = false
+
+            for (attempt in 0 until MAX_KEY_RETRIES) {
+                val apiKey = keyPool.acquireNextHealthyKey(triedKeys) ?: break
+                triedKeys.add(apiKey)
+
+                val res = executeSingleCall(
+                    apiKey = apiKey,
+                    model = modelId,
+                    systemInstruction = systemInstruction,
+                    textPrompt = textPrompt,
+                    jpegBytes = jpegBytes,
+                    jsonMode = jsonMode
+                )
+
+                if (res.text != null) {
+                    keyPool.reportSuccess(apiKey)
+                    if (mIdx > 0 && lastError != null) {
+                        _lastModelWarning.value = "$lastError → স্বয়ংক্রিয়ভাবে '$modelId' ব্যবহার করা হয়েছে।"
+                    }
+                    return GenerateOutcome(res.text, modelId)
                 }
-                return GenerateOutcome(res.text, candidate)
+
+                when (res.errorType) {
+                    ErrorType.RATE_LIMIT -> {
+                        keyPool.reportRateLimit(apiKey)
+                        lastError = "HTTP ${res.httpCode}: কী কুলডাউনে (429/503) — পরের কী চেষ্টা হচ্ছে"
+                        // Immediately rotate to next healthy key!
+                    }
+                    ErrorType.INVALID_KEY -> {
+                        keyPool.reportInvalidKey(apiKey)
+                        lastError = "HTTP ${res.httpCode}: অকার্যকর কী বাদ দেওয়া হয়েছে"
+                        // Immediately skip dead key!
+                    }
+                    ErrorType.MODEL_NOT_FOUND -> {
+                        lastError = "$modelId (${res.errorMessage})"
+                        modelUnavailable = true
+                        break // Switch to next fallback model immediately
+                    }
+                    ErrorType.OTHER -> {
+                        lastError = "$modelId (${res.errorMessage})"
+                        break
+                    }
+                }
             }
 
-            lastError = "$candidate (${res.errorMessage})"
-            // Only silently fall back on 404 / unsupported method / invalid preview model errors.
-            if (!res.shouldFallback) {
+            if (!modelUnavailable && lastError != null && modelId == modelCandidates.last()) {
                 _lastModelWarning.value = lastError
-                return GenerateOutcome(null, candidate, lastError)
+                return GenerateOutcome(null, modelId, lastError)
             }
         }
 
@@ -359,13 +412,16 @@ class GeminiRestClient {
         return GenerateOutcome(null, primaryModel, lastError)
     }
 
+    private enum class ErrorType { RATE_LIMIT, INVALID_KEY, MODEL_NOT_FOUND, OTHER }
+
     private data class RawAttempt(
         val text: String?,
+        val httpCode: Int = 0,
         val errorMessage: String? = null,
-        val shouldFallback: Boolean = false
+        val errorType: ErrorType = ErrorType.OTHER
     )
 
-    private fun executeGenerateContent(
+    private fun executeSingleCall(
         apiKey: String,
         model: String,
         systemInstruction: String,
@@ -416,17 +472,20 @@ class GeminiRestClient {
                 if (!resp.isSuccessful) {
                     val msg = parseApiErrorMessage(body)
                     val lower = msg.lowercase()
-                    val fallbackable = resp.code == 404 ||
-                        resp.code == 400 && (
-                            lower.contains("not found") ||
-                                lower.contains("not supported") ||
-                                lower.contains("unsupported") ||
-                                lower.contains("invalid argument")
-                            )
+                    val type = when {
+                        resp.code == 429 || resp.code == 503 || lower.contains("quota") || lower.contains("resource exhausted") ->
+                            ErrorType.RATE_LIMIT
+                        resp.code == 403 || (resp.code == 400 && (lower.contains("api key") || lower.contains("api_key_invalid"))) ->
+                            ErrorType.INVALID_KEY
+                        resp.code == 404 || (resp.code == 400 && (lower.contains("not found") || lower.contains("not supported") || lower.contains("unsupported"))) ->
+                            ErrorType.MODEL_NOT_FOUND
+                        else -> ErrorType.OTHER
+                    }
                     return@use RawAttempt(
                         text = null,
+                        httpCode = resp.code,
                         errorMessage = "HTTP ${resp.code}: ${msg.ifBlank { "Request failed" }}",
-                        shouldFallback = fallbackable
+                        errorType = type
                     )
                 }
 
@@ -443,7 +502,7 @@ class GeminiRestClient {
             RawAttempt(
                 text = null,
                 errorMessage = err.localizedMessage ?: "Network error",
-                shouldFallback = false
+                errorType = ErrorType.OTHER
             )
         }
     }
@@ -470,8 +529,8 @@ class GeminiRestClient {
         }.getOrElse {
             PlannerAction(
                 action = "ASK_USER",
-                thoughtBangla = "অ্যাকশন JSON পার্স করা যায়নি।",
-                spokenSummary = "স্ক্রিন বুঝতে সমস্যা হচ্ছে, আবার চেষ্টা করবেন কি?"
+                thoughtBangla = "অ্যাকশন নির্দেশ বোঝা যায়নি।",
+                spokenSummary = "স্ক্রিন বুঝতে একটু অসুবিধা হচ্ছে, আবার বলবেন কি?"
             )
         }
     }

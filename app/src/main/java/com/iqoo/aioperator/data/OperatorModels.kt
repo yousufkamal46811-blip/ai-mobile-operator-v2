@@ -95,6 +95,8 @@ data class OperatorSettings(
     val voiceName: String = "Aoede",
     val maxSteps: Int = 12,
     val streamScreenFrames: Boolean = false,
+    val useHybridVoiceMode: Boolean = true,
+    val safetyCheckpointEnabled: Boolean = true,
     val handsFreeReplyConfirm: Boolean = true,
     val semiAutoFaqMode: Boolean = true,
     val quietHoursEnabled: Boolean = false,
@@ -107,11 +109,12 @@ data class OperatorSettings(
         const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         const val FALLBACK_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         const val ALT_LIVE_MODEL = "models/gemini-2.0-flash-live-001"
-        const val DEFAULT_PLANNER_MODEL = "gemini-3-flash-preview"
-        const val FALLBACK_PLANNER_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_PLANNER_MODEL = "gemini-3.5-flash-lite"
+        const val FALLBACK_PLANNER_MODEL = "gemini-3-flash-preview"
         const val PRO_PLANNER_MODEL = "gemini-2.5-pro"
 
         val PLANNER_PRESETS = listOf(
+            "gemini-3.5-flash-lite" to "3.5 Flash Lite (Default)",
             "gemini-3.1-pro-preview" to "3.1 Pro Preview",
             "gemini-3-pro-preview" to "3 Pro Preview",
             "gemini-3-flash-preview" to "3 Flash Preview",

@@ -66,10 +66,8 @@ class MultiClipboardTracker(
     ): String {
         val merged = mergeItemsSync(items)
         if (merged.isBlank()) return ""
-        val apiKey = preferences.getApiKey()
-        val result = if (apiKey.isNotBlank()) {
+        val result = if (preferences.getAllApiKeys().isNotEmpty()) {
             restClient.transformClipboard(
-                apiKey = apiKey,
                 model = preferences.settings.value.plannerModel,
                 mergedText = merged,
                 instruction = instruction,

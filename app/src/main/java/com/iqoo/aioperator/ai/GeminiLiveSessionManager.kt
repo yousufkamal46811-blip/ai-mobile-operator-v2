@@ -2,6 +2,7 @@ package com.iqoo.aioperator.ai
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -13,10 +14,20 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
+import com.iqoo.aioperator.agent.LocalActionRouter
+import com.iqoo.aioperator.agent.LocalRouteResult
 import com.iqoo.aioperator.data.LiveSessionState
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,15 +55,20 @@ import kotlin.math.min
 class GeminiLiveSessionManager(
     context: Context,
     private val preferences: OperatorPreferences,
+    private val keyPool: ApiKeyPoolManager,
     private val restClient: GeminiRestClient,
+    private val onStartTaskGoal: (String) -> Unit,
     private val onToolCall: (name: String, args: JSONObject) -> String
 ) {
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // NO pingInterval so sessions never drop with "sent ping but didn't receive pong within 20000ms".
     private val okHttp = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private var webSocket: WebSocket? = null
@@ -60,6 +76,7 @@ class GeminiLiveSessionManager(
     private var audioTrack: AudioTrack? = null
     private var micJob: Job? = null
     private var screenFrameJob: Job? = null
+    private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
@@ -71,11 +88,18 @@ class GeminiLiveSessionManager(
     private var isModelSpeaking = false
 
     @Volatile
-    private var attemptedFallback = false
+    private var setupCompleted = false
+
+    @Volatile
+    private var hybridLoopActive = false
+
+    @Volatile
+    private var wsReconnectAttempts = 0
 
     @Volatile
     private var turnHadAudioBytes = false
 
+    private val triedWsKeys = mutableSetOf<String>()
     private val turnTranscriptBuilder = StringBuilder()
 
     private val _state = MutableStateFlow<LiveSessionState>(LiveSessionState.Idle)
@@ -105,6 +129,26 @@ class GeminiLiveSessionManager(
                     }
                     tts?.setSpeechRate(0.98f)
                     tts?.setPitch(1.0f)
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            isModelSpeaking = true
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            isModelSpeaking = false
+                            if (hybridLoopActive) {
+                                mainHandler.postDelayed({ startHybridListeningCycle() }, 350L)
+                            }
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            isModelSpeaking = false
+                            if (hybridLoopActive) {
+                                mainHandler.postDelayed({ startHybridListeningCycle() }, 500L)
+                            }
+                        }
+                    })
                     ttsReady = true
                 }
             }
@@ -112,17 +156,26 @@ class GeminiLiveSessionManager(
     }
 
     fun startLiveCall() {
-        val apiKey = preferences.getApiKey()
-        if (apiKey.isBlank()) {
-            _state.value = LiveSessionState.Error("Gemini API Key পাওয়া যায়নি। সেটিংস ট্যাবে গিয়ে কী-টি সেভ করুন।")
+        stopLiveCall()
+        _liveWarningBanner.value = null
+
+        val settings = preferences.settings.value
+        if (settings.useHybridVoiceMode) {
+            startHybridVoiceLoop("নির্ভুল বাংলা ভয়েস চালু — শুনছি...")
+            return
+        }
+
+        val apiKey = keyPool.acquireNextHealthyKey()
+        if (apiKey == null) {
+            // Even without a live WS key, inform user clearly and switch to hybrid listening if key missing
+            _state.value = LiveSessionState.Error("Gemini API Key পাওয়া যায়নি। সেটিংস ট্যাবে যোগ করুন।")
             speakLocalTts("অনুগ্রহ করে সেটিংস ট্যাবে গিয়ে Gemini API Key যোগ করুন।")
             return
         }
 
-        stopLiveCall()
-        attemptedFallback = false
-        _liveWarningBanner.value = null
-        val settings = preferences.settings.value
+        wsReconnectAttempts = 0
+        triedWsKeys.clear()
+        triedWsKeys.add(apiKey)
         connectWebSocket(apiKey, settings.liveModel, settings.voiceName, settings.streamScreenFrames)
     }
 
@@ -132,6 +185,7 @@ class GeminiLiveSessionManager(
         voiceName: String,
         streamFrames: Boolean
     ) {
+        setupCompleted = false
         _state.value = LiveSessionState.Connecting
         val normalizedModel = if (modelId.startsWith("models/")) modelId.trim() else "models/${modelId.trim()}"
         val wsUrl =
@@ -141,86 +195,230 @@ class GeminiLiveSessionManager(
         webSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 routeAudioToSpeakerIfNoHeadset()
-                sendSetupMessage(ws, normalizedModel, voiceName)
                 startAudioPlayback()
-                startMicStreaming(ws)
-                if (streamFrames) {
-                    startScreenFrameStreaming(ws)
-                }
-                _state.value = LiveSessionState.Listening(0f, "শুনছি, বলুন...")
+                sendSetupMessage(ws, normalizedModel, voiceName)
+                // Do NOT stream PCM mic until server confirms setupComplete!
+                _state.value = LiveSessionState.Connecting
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                handleServerMessage(ws, text)
+                handleServerMessage(ws, apiKey, text, streamFrames)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                handleServerMessage(ws, bytes.utf8())
+                handleServerMessage(ws, apiKey, bytes.utf8(), streamFrames)
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 stopAudioIo()
-                val httpInfo = response?.code?.let { "HTTP $it: " }.orEmpty()
-                val msg = "$httpInfo${t.localizedMessage ?: "WebSocket সংযোগ ব্যর্থ হয়েছে"}"
-                handleLiveModelFailure(apiKey, normalizedModel, voiceName, streamFrames, msg)
+                val httpCode = response?.code ?: 0
+                val msg = (if (httpCode > 0) "HTTP $httpCode: " else "") + (t.localizedMessage ?: "WebSocket বন্ধ হয়েছে")
+                handleLiveFailureAndRotateOrHybrid(apiKey, httpCode, normalizedModel, voiceName, streamFrames, msg)
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 stopAudioIo()
                 val isErrorClose = code != 1000 && reason.isNotBlank()
                 if (isErrorClose) {
-                    handleLiveModelFailure(
+                    handleLiveFailureAndRotateOrHybrid(
                         apiKey,
+                        code,
                         normalizedModel,
                         voiceName,
                         streamFrames,
                         "Close $code: $reason"
                     )
-                } else if (_state.value !is LiveSessionState.Fallback) {
+                } else if (!hybridLoopActive && _state.value !is LiveSessionState.Fallback) {
                     _state.value = LiveSessionState.Idle
                 }
             }
         })
     }
 
-    private fun handleLiveModelFailure(
-        apiKey: String,
-        failedModel: String,
+    private fun handleLiveFailureAndRotateOrHybrid(
+        failedKey: String,
+        code: Int,
+        modelId: String,
         voiceName: String,
         streamFrames: Boolean,
         errorDetail: String
     ) {
-        val fallbackRaw = preferences.settings.value.liveFallbackModel.trim()
-        val fallbackModel = if (fallbackRaw.startsWith("models/")) fallbackRaw else "models/$fallbackRaw"
         val lower = errorDetail.lowercase()
-        val looksUnsupported = lower.contains("404") ||
-            lower.contains("not found") ||
-            lower.contains("not supported") ||
-            lower.contains("unsupported") ||
-            lower.contains("1008") ||
-            lower.contains("1007")
+        val isQuota = code == 429 || lower.contains("429") || lower.contains("quota") || lower.contains("resource exhausted")
+        val isInvalid = code == 403 || lower.contains("api key") || lower.contains("invalid")
 
-        if (!attemptedFallback && looksUnsupported && fallbackModel != failedModel) {
-            attemptedFallback = true
-            _liveWarningBanner.value = "লাইভ মডেল '$failedModel' কাজ করেনি ($errorDetail) — '$fallbackModel'-এ সুইচ করা হচ্ছে।"
-            connectWebSocket(apiKey, fallbackModel, voiceName, streamFrames)
-            return
+        if (isQuota) keyPool.reportRateLimit(failedKey)
+        if (isInvalid) keyPool.reportInvalidKey(failedKey)
+
+        // Seamless key rotation on quota/invalid before falling back to Hybrid Voice!
+        if ((isQuota || isInvalid) && wsReconnectAttempts < 4) {
+            val nextKey = keyPool.acquireNextHealthyKey(triedWsKeys)
+            if (nextKey != null) {
+                wsReconnectAttempts++
+                triedWsKeys.add(nextKey)
+                _liveWarningBanner.value = "কী লিমিট/সমস্যা ($errorDetail) → পরের সচল কী দিয়ে Live Call যুক্ত হচ্ছে..."
+                connectWebSocket(nextKey, modelId, voiceName, streamFrames)
+                return
+            }
         }
 
-        val banner = "লাইভ মডেল '$failedModel' ত্রুটি: $errorDetail — সাধারণ ভয়েস মোডে চালু আছে।"
+        // Automatically switch into ACTIVE Hybrid STT + Gemini + TTS listening loop (never leave mic dead!)
+        val banner = "Live WebSocket ($modelId) সংযোগ পাওয়া যায়নি ($errorDetail) — স্বয়ংক্রিয়ভাবে নির্ভুল বাংলা ভয়েস (STT+TTS) চালু হয়েছে।"
         _liveWarningBanner.value = banner
-        _state.value = LiveSessionState.Fallback(banner)
-        speakLocalTts("লাইভ সংযোগে সমস্যা হয়েছে। সাধারণ ভয়েস মোডে কথা বলুন।")
+        startHybridVoiceLoop("নির্ভুল বাংলা ভয়েস চালু — শুনছি...")
     }
 
-    fun stopLiveCall() {
+    // ==================== HYBRID STT + GEMINI + TTS ENGINE ====================
+
+    private fun startHybridVoiceLoop(statusMsg: String) {
+        stopWebSocketOnly()
+        hybridLoopActive = true
+        routeAudioToSpeakerIfNoHeadset()
+        _state.value = LiveSessionState.Listening(0.1f, statusMsg)
+        mainHandler.post { startHybridListeningCycle() }
+    }
+
+    private fun startHybridListeningCycle() {
+        if (!hybridLoopActive || isModelSpeaking) return
+
+        mainHandler.post {
+            runCatching {
+                destroySpeechRecognizer()
+                if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                    _state.value = LiveSessionState.Fallback("এই ফোনে SpeechRecognizer পাওয়া যায়নি। নিচে লিখে কথা বলুন।")
+                    return@post
+                }
+
+                val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+                speechRecognizer = sr
+                sr.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        _state.value = LiveSessionState.Listening(0.05f, "শুনছি, বাংলায় বলুন...")
+                    }
+
+                    override fun onBeginningOfSpeech() {
+                        _state.value = LiveSessionState.Listening(0.45f, "আপনার কথা শুনছি...")
+                    }
+
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val amp = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                        if (_state.value is LiveSessionState.Listening) {
+                            _state.value = LiveSessionState.Listening(amp, "শুনছি...")
+                        }
+                    }
+
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+                    override fun onEndOfSpeech() = Unit
+
+                    override fun onError(error: Int) {
+                        if (!hybridLoopActive || isModelSpeaking) return
+                        // Continuously auto-restart listening on silence/timeout/no-match errors
+                        val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L
+                        mainHandler.postDelayed({ startHybridListeningCycle() }, delayMs)
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                        if (spoken.isNotBlank()) {
+                            handleRecognizedSpeech(spoken)
+                        } else if (hybridLoopActive) {
+                            mainHandler.postDelayed({ startHybridListeningCycle() }, 350L)
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()?.trim().orEmpty()
+                        if (partial.isNotBlank()) {
+                            _lastTranscript.value = "আপনি বলছেন: $partial"
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                }
+                sr.startListening(intent)
+            }.onFailure {
+                if (hybridLoopActive) {
+                    mainHandler.postDelayed({ startHybridListeningCycle() }, 800L)
+                }
+            }
+        }
+    }
+
+    private fun handleRecognizedSpeech(userSpeech: String) {
+        _lastTranscript.value = "আপনি বলেছেন: $userSpeech"
+        _state.value = LiveSessionState.Speaking("ভাবছি...", "উত্তর তৈরি করছি...")
+        scope.launch {
+            // 1) Check instant local phone/app commands first (WhatsApp, Messenger, Back, Home, Scroll)
+            when (val route = LocalActionRouter.tryHandleLocally(appContext, userSpeech)) {
+                is LocalRouteResult.Handled -> {
+                    _lastTranscript.value = route.spokenBangla
+                    _state.value = LiveSessionState.Speaking(route.spokenBangla, "বলছি...")
+                    speakLocalTts(route.spokenBangla)
+                    return@launch
+                }
+                is LocalRouteResult.LaunchedAndContinue -> {
+                    _lastTranscript.value = route.spokenBangla
+                    _state.value = LiveSessionState.Speaking(route.spokenBangla, "বলছি...")
+                    speakLocalTts(route.spokenBangla)
+                    onStartTaskGoal(route.remainingGoal)
+                    return@launch
+                }
+                LocalRouteResult.NotHandled -> Unit
+            }
+
+            // 2) Answer via Gemini REST using the 150-key rotation pool!
+            val reply = restClient.askFallbackVoiceReply(
+                model = preferences.settings.value.plannerModel,
+                userText = userSpeech,
+                fallbackModel = preferences.settings.value.plannerFallbackModel
+            )
+            val cleanReply = stripMarkdownForSpeech(reply)
+            _lastTranscript.value = cleanReply
+            _state.value = LiveSessionState.Speaking(cleanReply, "বলছি...")
+            speakLocalTts(cleanReply)
+
+            // Safety fallback timer in case TTS utterance callback isn't fired on some ROMs
+            if (!ttsReady) {
+                delay(1800L)
+                if (hybridLoopActive) startHybridListeningCycle()
+            }
+        }
+    }
+
+    private fun destroySpeechRecognizer() {
+        runCatching {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        }
+        speechRecognizer = null
+    }
+
+    private fun stopWebSocketOnly() {
+        setupCompleted = false
         micJob?.cancel()
         micJob = null
         screenFrameJob?.cancel()
         screenFrameJob = null
-        runCatching { webSocket?.close(1000, "User stopped") }
+        runCatching { webSocket?.close(1000, "Switched mode") }
         webSocket = null
         stopAudioIo()
+    }
+
+    fun stopLiveCall() {
+        hybridLoopActive = false
+        mainHandler.post { destroySpeechRecognizer() }
+        stopWebSocketOnly()
         runCatching { tts?.stop() }
         isModelSpeaking = false
         turnHadAudioBytes = false
@@ -242,7 +440,7 @@ class GeminiLiveSessionManager(
         val clean = text.trim()
         if (clean.isEmpty()) return
         val ws = webSocket
-        if (ws != null && _state.value !is LiveSessionState.Fallback && _state.value !is LiveSessionState.Idle) {
+        if (ws != null && setupCompleted && !hybridLoopActive) {
             interruptPlayback()
             turnHadAudioBytes = false
             turnTranscriptBuilder.clear()
@@ -264,22 +462,7 @@ class GeminiLiveSessionManager(
             }
             ws.send(payload.toString())
         } else {
-            scope.launch {
-                val reply = restClient.askFallbackVoiceReply(
-                    apiKey = preferences.getApiKey(),
-                    model = preferences.settings.value.plannerModel,
-                    userText = clean,
-                    fallbackModel = preferences.settings.value.plannerFallbackModel
-                )
-                val cleanReply = stripMarkdownForSpeech(reply)
-                _lastTranscript.value = cleanReply
-                _state.value = LiveSessionState.Speaking(cleanReply, "উত্তর দিচ্ছি...")
-                speakLocalTts(cleanReply)
-                delay(1800L)
-                if (_state.value is LiveSessionState.Speaking) {
-                    _state.value = LiveSessionState.Idle
-                }
-            }
+            handleRecognizedSpeech(clean)
         }
     }
 
@@ -289,15 +472,17 @@ class GeminiLiveSessionManager(
         routeAudioToSpeakerIfNoHeadset()
         _lastTranscript.value = spoken
         if (ttsReady) {
-            runCatching {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-                tts?.setAudioAttributes(attrs)
-                tts?.setSpeechRate(0.98f)
-                tts?.setPitch(1.0f)
-                tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "op_${System.currentTimeMillis()}")
+            mainHandler.post {
+                runCatching {
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                    tts?.setAudioAttributes(attrs)
+                    tts?.setSpeechRate(0.98f)
+                    tts?.setPitch(1.0f)
+                    tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "op_${System.currentTimeMillis()}")
+                }
             }
         }
     }
@@ -359,7 +544,6 @@ class GeminiLiveSessionManager(
                             )
                         }
                     )
-                    // Request clean spoken Bangla transcript separately from internal model thoughts.
                     put("outputAudioTranscription", JSONObject())
                     put(
                         "systemInstruction",
@@ -461,9 +645,21 @@ class GeminiLiveSessionManager(
         return JSONArray().put(JSONObject().put("functionDeclarations", fnArray))
     }
 
-    private fun handleServerMessage(ws: WebSocket, raw: String) {
+    private fun handleServerMessage(ws: WebSocket, apiKey: String, raw: String, streamFrames: Boolean) {
         runCatching {
             val root = JSONObject(raw)
+
+            // Wait for setupComplete BEFORE starting 16kHz PCM mic streaming!
+            if (root.has("setupComplete") && !setupCompleted) {
+                setupCompleted = true
+                keyPool.reportSuccess(apiKey)
+                startMicStreaming(ws)
+                if (streamFrames) {
+                    startScreenFrameStreaming(ws)
+                }
+                _state.value = LiveSessionState.Listening(0f, "Live কল চালু — শুনছি...")
+                return@runCatching
+            }
 
             val toolCall = root.optJSONObject("toolCall")
             if (toolCall != null) {
@@ -502,7 +698,6 @@ class GeminiLiveSessionManager(
                 return@runCatching
             }
 
-            // Capture clean spoken output transcription (separate from internal thoughts).
             val outputTranscription = serverContent.optJSONObject("outputTranscription")
                 ?: serverContent.optJSONObject("outputAudioTranscription")
             val spokenChunk = outputTranscription?.optString("text").orEmpty()
@@ -518,7 +713,6 @@ class GeminiLiveSessionManager(
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue
-                    // Ignore internal English reasoning / thought parts completely in UI & speech.
                     if (part.optBoolean("thought", false)) continue
 
                     val text = part.optString("text")
@@ -544,7 +738,6 @@ class GeminiLiveSessionManager(
             if (serverContent.optBoolean("turnComplete", false)) {
                 val finalCleanText = stripMarkdownForSpeech(turnTranscriptBuilder.toString())
                 if (!turnHadAudioBytes && finalCleanText.isNotBlank()) {
-                    // Fallback: speak cleaned Bangla text aloud if the model returned text only.
                     speakLocalTts(finalCleanText)
                 }
                 isModelSpeaking = false
@@ -642,14 +835,14 @@ class GeminiLiveSessionManager(
                 agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
             }
 
-            val buffer = ByteArray(3200) // ~100ms chunks at 16kHz 16-bit mono
+            val buffer = ByteArray(3200)
             runCatching { recorder.startRecording() }.onFailure {
-                _state.value = LiveSessionState.Fallback("মাইক্রোফোন অনুমতি নেই বা অন্য অ্যাপ ব্যবহার করছে।")
+                startHybridVoiceLoop("মাইক সরাসরি চালু হচ্ছে...")
                 return@launch
             }
 
             var speechFrames = 0
-            while (isActive) {
+            while (isActive && setupCompleted) {
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     val amp = computeAmplitude(buffer, read)
@@ -690,7 +883,7 @@ class GeminiLiveSessionManager(
     private fun startScreenFrameStreaming(ws: WebSocket) {
         screenFrameJob?.cancel()
         screenFrameJob = scope.launch {
-            while (isActive) {
+            while (isActive && setupCompleted) {
                 delay(1800L)
                 val svc = OperatorAccessibilityService.instance ?: continue
                 val frame = svc.captureSomFrame(hideOverlayBriefly = false)

@@ -1,10 +1,12 @@
 package com.iqoo.aioperator.agent
 
+import android.content.Context
 import com.iqoo.aioperator.ai.GeminiRestClient
 import com.iqoo.aioperator.data.AgentRunState
 import com.iqoo.aioperator.data.AuditLogEntry
 import com.iqoo.aioperator.data.OperatorDatabase
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -18,16 +20,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 class AutonomousTaskRunner(
+    private val context: Context,
     private val database: OperatorDatabase,
     private val preferences: OperatorPreferences,
+    private val keyPool: ApiKeyPoolManager,
     private val restClient: GeminiRestClient,
-    private val selfPackageName: String,
     private val onSpeakBangla: (String) -> Unit,
     private val onMergeAndPasteClipboard: () -> String
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var currentJob: Job? = null
     private var checkpointGate: CompletableDeferred<Boolean>? = null
+
+    @Volatile
+    private var checkpointSnoozeUntilMs: Long = 0L
 
     private val _state = MutableStateFlow<AgentRunState>(AgentRunState.Idle)
     val state: StateFlow<AgentRunState> = _state.asStateFlow()
@@ -40,6 +46,35 @@ class AutonomousTaskRunner(
         val maxSteps = (maxStepsOverride ?: preferences.settings.value.maxSteps).coerceIn(3, 30)
 
         currentJob = scope.launch {
+            // 0) Try instant zero-latency local command / app launch FIRST (never blocked by checkpoints!)
+            when (val local = LocalActionRouter.tryHandleLocally(context, cleanGoal)) {
+                is LocalRouteResult.Handled -> {
+                    _state.value = AgentRunState.Completed(cleanGoal, local.spokenBangla)
+                    onSpeakBangla(local.spokenBangla)
+                    database.appendAuditLog(
+                        AuditLogEntry(
+                            taskGoal = cleanGoal,
+                            stepIndex = 0,
+                            actionType = "LOCAL_ACTION",
+                            targetSummary = local.spokenBangla,
+                            resultStatus = "OK"
+                        )
+                    )
+                    return@launch
+                }
+                is LocalRouteResult.LaunchedAndContinue -> {
+                    _state.value = AgentRunState.Running(
+                        goal = cleanGoal,
+                        step = 0,
+                        maxSteps = maxSteps,
+                        thought = local.spokenBangla
+                    )
+                    onSpeakBangla(local.spokenBangla)
+                    delay(local.settleDelayMs)
+                }
+                LocalRouteResult.NotHandled -> Unit
+            }
+
             val service = OperatorAccessibilityService.instance
             if (service == null) {
                 val msg = "Accessibility Service চালু নেই। লাইভ এজেন্ট ট্যাব থেকে চালু করুন।"
@@ -57,9 +92,8 @@ class AutonomousTaskRunner(
                 return@launch
             }
 
-            val apiKey = preferences.getApiKey()
-            if (apiKey.isBlank()) {
-                val msg = "Gemini API Key সেট করা নেই। লগ ও সেটিংস ট্যাবে যোগ করুন।"
+            if (keyPool.getAllKeys().isEmpty()) {
+                val msg = "Gemini API Key সেট করা নেই। সেটিংস ট্যাবে যোগ করুন।"
                 _state.value = AgentRunState.Failed(msg)
                 onSpeakBangla(msg)
                 return@launch
@@ -81,8 +115,14 @@ class AutonomousTaskRunner(
                 )
                 val frame = service.captureSomFrame(hideOverlayBriefly = true)
 
-                // 2) Guardrail Human-Checkpoint check (third-party apps only)
-                val trigger = UiGuardrailScanner.detectCheckpointReason(frame, selfPackageName)
+                // 2) Guardrail Human-Checkpoint check (respects Settings toggle + 90s snooze + third-party edit fields only!)
+                val now = System.currentTimeMillis()
+                val checkEnabled = preferences.settings.value.safetyCheckpointEnabled && now >= checkpointSnoozeUntilMs
+                val trigger = UiGuardrailScanner.detectCheckpointReason(
+                    frame = frame,
+                    selfPackage = context.packageName,
+                    checkpointEnabled = checkEnabled
+                )
                 if (trigger != null) {
                     _state.value = AgentRunState.PausedForHuman(
                         goal = cleanGoal,
@@ -109,10 +149,11 @@ class AutonomousTaskRunner(
                         _state.value = AgentRunState.Stopped("ইউজার টাস্ক থামিয়েছেন।")
                         return@launch
                     }
+                    checkpointSnoozeUntilMs = System.currentTimeMillis() + 90_000L
                     continue
                 }
 
-                // 3) Think
+                // 3) Think (uses ApiKeyPoolManager round-robin with 6x auto-retry!)
                 _state.value = AgentRunState.Running(
                     goal = cleanGoal,
                     step = step,
@@ -120,7 +161,6 @@ class AutonomousTaskRunner(
                     thought = "ধাপ $step/$maxSteps: পরবর্তী অ্যাকশন পরিকল্পনা করছি..."
                 )
                 val action = restClient.planNextAction(
-                    apiKey = apiKey,
                     model = model,
                     goal = cleanGoal,
                     stepIndex = step,
@@ -167,6 +207,7 @@ class AutonomousTaskRunner(
                         _state.value = AgentRunState.Stopped("ইউজার বিরত হয়েছেন।")
                         return@launch
                     }
+                    checkpointSnoozeUntilMs = System.currentTimeMillis() + 90_000L
                     continue
                 }
 
@@ -229,6 +270,7 @@ class AutonomousTaskRunner(
                         _state.value = AgentRunState.Stopped("লুপ শনাক্ত হওয়ায় থামানো হয়েছে।")
                         return@launch
                     }
+                    checkpointSnoozeUntilMs = System.currentTimeMillis() + 90_000L
                     stuckCount = 0
                 }
             }
@@ -240,6 +282,7 @@ class AutonomousTaskRunner(
     }
 
     fun continueAfterCheckpoint() {
+        checkpointSnoozeUntilMs = System.currentTimeMillis() + 90_000L
         checkpointGate?.complete(true)
     }
 

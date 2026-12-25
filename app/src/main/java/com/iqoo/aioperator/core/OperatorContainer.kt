@@ -9,6 +9,7 @@ import com.iqoo.aioperator.crm.CustomerReplyManager
 import com.iqoo.aioperator.data.CustomerOrder
 import com.iqoo.aioperator.data.OperatorDatabase
 import com.iqoo.aioperator.data.OperatorPreferences
+import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,8 +22,9 @@ class OperatorContainer private constructor(context: Context) {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val preferences = OperatorPreferences(appContext)
+    val keyPool = ApiKeyPoolManager(preferences.getAllApiKeys())
     val database = OperatorDatabase.getInstance(appContext)
-    val restClient = GeminiRestClient()
+    val restClient = GeminiRestClient(keyPool)
     val clipboardTracker = MultiClipboardTracker(appContext, database, preferences, restClient)
     val customerReplyManager = CustomerReplyManager(appContext, database, preferences, restClient)
 
@@ -33,10 +35,11 @@ class OperatorContainer private constructor(context: Context) {
 
     init {
         taskRunner = AutonomousTaskRunner(
+            context = appContext,
             database = database,
             preferences = preferences,
+            keyPool = keyPool,
             restClient = restClient,
-            selfPackageName = appContext.packageName,
             onSpeakBangla = { text -> liveSessionManager.speakLocalTts(text) },
             onMergeAndPasteClipboard = {
                 val merged = clipboardTracker.mergeItemsSync(database.clipboardItems.value.take(5))
@@ -48,7 +51,9 @@ class OperatorContainer private constructor(context: Context) {
         liveSessionManager = GeminiLiveSessionManager(
             context = appContext,
             preferences = preferences,
+            keyPool = keyPool,
             restClient = restClient,
+            onStartTaskGoal = { goal -> taskRunner.startTask(goal) },
             onToolCall = ::handleLiveToolCall
         )
         clipboardTracker.startTracking()
@@ -70,10 +75,10 @@ class OperatorContainer private constructor(context: Context) {
                         val bytes = frame.jpegBytes
                         if (bytes != null) {
                             val ocr = restClient.analyzeImageOcr(
-                                apiKey = preferences.getApiKey(),
                                 model = preferences.settings.value.plannerModel,
                                 jpegBytes = bytes,
-                                targetLang = "Bangla"
+                                targetLang = "Bangla",
+                                fallbackModel = preferences.settings.value.plannerFallbackModel
                             )
                             liveSessionManager.speakLocalTts(ocr.summary.ifBlank { ocr.translation })
                         }

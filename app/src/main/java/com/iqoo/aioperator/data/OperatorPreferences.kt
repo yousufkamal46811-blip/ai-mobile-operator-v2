@@ -16,8 +16,7 @@ class OperatorPreferences(context: Context) {
     val settings: StateFlow<OperatorSettings> = _settings.asStateFlow()
 
     private fun loadSettings(): OperatorSettings {
-        val storedKey = prefs.getString(KEY_API_ENCRYPTED, "").orEmpty()
-        val hasKey = storedKey.isNotBlank() && VaultCrypto.decrypt(storedKey).isNotBlank()
+        val hasKey = getAllApiKeys().isNotEmpty()
         val pkgs = prefs.getStringSet(KEY_MONITORED_PKGS, null)
             ?: OperatorSettings.DEFAULT_MONITORED_PACKAGES
         return OperatorSettings(
@@ -32,6 +31,8 @@ class OperatorPreferences(context: Context) {
             voiceName = prefs.getString(KEY_VOICE_NAME, "Aoede") ?: "Aoede",
             maxSteps = prefs.getInt(KEY_MAX_STEPS, 12).coerceIn(3, 30),
             streamScreenFrames = prefs.getBoolean(KEY_STREAM_FRAMES, false),
+            useHybridVoiceMode = prefs.getBoolean(KEY_USE_HYBRID_VOICE, true),
+            safetyCheckpointEnabled = prefs.getBoolean(KEY_SAFETY_CHECKPOINT, true),
             handsFreeReplyConfirm = prefs.getBoolean(KEY_HANDS_FREE_CONFIRM, true),
             semiAutoFaqMode = prefs.getBoolean(KEY_SEMI_AUTO_FAQ, true),
             quietHoursEnabled = prefs.getBoolean(KEY_QUIET_ENABLED, false),
@@ -42,21 +43,74 @@ class OperatorPreferences(context: Context) {
         )
     }
 
-    fun getApiKey(): String {
-        val encrypted = prefs.getString(KEY_API_ENCRYPTED, "").orEmpty()
-        return if (encrypted.isNotBlank()) VaultCrypto.decrypt(encrypted).trim() else ""
+    /**
+     * Loads unlimited AES-GCM encrypted API keys across chunks (40 keys/chunk)
+     * and migrates any legacy single key cleanly.
+     */
+    fun getAllApiKeys(): List<String> {
+        val result = mutableListOf<String>()
+        val chunkCount = prefs.getInt(KEY_API_POOL_CHUNK_COUNT, 0)
+        if (chunkCount > 0) {
+            for (i in 0 until chunkCount) {
+                val enc = prefs.getString("${KEY_API_POOL_CHUNK_PREFIX}$i", "").orEmpty()
+                if (enc.isNotBlank()) {
+                    val plain = VaultCrypto.decrypt(enc)
+                    if (plain.isNotBlank()) {
+                        plain.split('\n')
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .forEach { result.add(it) }
+                    }
+                }
+            }
+        } else {
+            // Legacy single-key migration
+            val legacyEnc = prefs.getString(KEY_API_ENCRYPTED, "").orEmpty()
+            if (legacyEnc.isNotBlank()) {
+                val single = VaultCrypto.decrypt(legacyEnc).trim()
+                if (single.isNotEmpty()) {
+                    result.add(single)
+                }
+            }
+        }
+        return result.distinct()
+    }
+
+    fun getApiKey(): String = getAllApiKeys().firstOrNull().orEmpty()
+
+    fun saveApiKeyPool(keys: List<String>) {
+        val cleaned = keys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val editor = prefs.edit()
+        val oldChunks = prefs.getInt(KEY_API_POOL_CHUNK_COUNT, 0)
+        for (i in 0 until oldChunks) {
+            editor.remove("${KEY_API_POOL_CHUNK_PREFIX}$i")
+        }
+        editor.remove(KEY_API_ENCRYPTED)
+
+        if (cleaned.isEmpty()) {
+            editor.putInt(KEY_API_POOL_CHUNK_COUNT, 0).apply()
+        } else {
+            val chunks = cleaned.chunked(KEYS_PER_CHUNK)
+            chunks.forEachIndexed { idx, chunk ->
+                val encrypted = VaultCrypto.encrypt(chunk.joinToString("\n"))
+                editor.putString("${KEY_API_POOL_CHUNK_PREFIX}$idx", encrypted)
+            }
+            editor.putInt(KEY_API_POOL_CHUNK_COUNT, chunks.size).apply()
+        }
+        _settings.value = loadSettings()
     }
 
     fun saveApiKey(rawKey: String) {
         val trimmed = rawKey.trim()
-        val encrypted = if (trimmed.isEmpty()) "" else VaultCrypto.encrypt(trimmed)
-        prefs.edit().putString(KEY_API_ENCRYPTED, encrypted).apply()
-        _settings.value = loadSettings()
+        if (trimmed.isEmpty()) {
+            saveApiKeyPool(emptyList())
+        } else {
+            saveApiKeyPool(listOf(trimmed))
+        }
     }
 
     fun clearApiKey() {
-        prefs.edit().remove(KEY_API_ENCRYPTED).apply()
-        _settings.value = loadSettings()
+        saveApiKeyPool(emptyList())
     }
 
     fun updateSettings(transform: (OperatorSettings) -> OperatorSettings) {
@@ -69,6 +123,8 @@ class OperatorPreferences(context: Context) {
             .putString(KEY_VOICE_NAME, next.voiceName)
             .putInt(KEY_MAX_STEPS, next.maxSteps.coerceIn(3, 30))
             .putBoolean(KEY_STREAM_FRAMES, next.streamScreenFrames)
+            .putBoolean(KEY_USE_HYBRID_VOICE, next.useHybridVoiceMode)
+            .putBoolean(KEY_SAFETY_CHECKPOINT, next.safetyCheckpointEnabled)
             .putBoolean(KEY_HANDS_FREE_CONFIRM, next.handsFreeReplyConfirm)
             .putBoolean(KEY_SEMI_AUTO_FAQ, next.semiAutoFaqMode)
             .putBoolean(KEY_QUIET_ENABLED, next.quietHoursEnabled)
@@ -76,7 +132,7 @@ class OperatorPreferences(context: Context) {
             .putInt(KEY_QUIET_END, next.quietEndHour)
             .putStringSet(KEY_MONITORED_PKGS, next.monitoredPackages)
             .apply()
-        _settings.value = next.copy(hasApiKey = getApiKey().isNotBlank())
+        _settings.value = next.copy(hasApiKey = getAllApiKeys().isNotEmpty())
     }
 
     fun isInQuietHours(): Boolean {
@@ -92,7 +148,10 @@ class OperatorPreferences(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "ai_operator_prefs"
+        private const val KEYS_PER_CHUNK = 40
         private const val KEY_API_ENCRYPTED = "gemini_api_key_enc"
+        private const val KEY_API_POOL_CHUNK_COUNT = "gemini_api_pool_chunks"
+        private const val KEY_API_POOL_CHUNK_PREFIX = "gemini_api_pool_enc_"
         private const val KEY_LIVE_MODEL = "live_model"
         private const val KEY_LIVE_FALLBACK_MODEL = "live_fallback_model"
         private const val KEY_PLANNER_MODEL = "planner_model"
@@ -100,6 +159,8 @@ class OperatorPreferences(context: Context) {
         private const val KEY_VOICE_NAME = "voice_name"
         private const val KEY_MAX_STEPS = "max_steps"
         private const val KEY_STREAM_FRAMES = "stream_screen_frames"
+        private const val KEY_USE_HYBRID_VOICE = "use_hybrid_voice"
+        private const val KEY_SAFETY_CHECKPOINT = "safety_checkpoint_enabled"
         private const val KEY_HANDS_FREE_CONFIRM = "hands_free_confirm"
         private const val KEY_SEMI_AUTO_FAQ = "semi_auto_faq"
         private const val KEY_QUIET_ENABLED = "quiet_enabled"

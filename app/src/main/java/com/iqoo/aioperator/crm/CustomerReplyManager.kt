@@ -97,12 +97,10 @@ class CustomerReplyManager(
         )
         _pendingMessages.value = listOf(pending) + _pendingMessages.value.take(24)
 
-        // Upgrade draft via Gemini if API key is configured.
-        val apiKey = preferences.getApiKey()
-        if (apiKey.isNotBlank()) {
+        // Upgrade draft via Gemini using the auto-rotating API key pool.
+        if (preferences.getAllApiKeys().isNotEmpty()) {
             scope.launch {
                 val aiDraft = restClient.draftBanglishReply(
-                    apiKey = apiKey,
                     model = preferences.settings.value.plannerModel,
                     senderName = pending.senderName,
                     customerMessage = cleanText,

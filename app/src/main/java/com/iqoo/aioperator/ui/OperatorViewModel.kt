@@ -23,6 +23,8 @@ import com.iqoo.aioperator.data.VaultMacro
 import com.iqoo.aioperator.data.VisionOcrResult
 import com.iqoo.aioperator.data.WorkflowPlaybook
 import com.iqoo.aioperator.overlay.FloatingOrbService
+import com.iqoo.aioperator.security.ApiKeyPoolManager
+import com.iqoo.aioperator.security.ApiKeyPoolStats
 import com.iqoo.aioperator.security.VaultCrypto
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import com.iqoo.aioperator.util.PermissionHelper
@@ -80,6 +82,7 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
 
     val plannerModelWarning: StateFlow<String?> = container.restClient.lastModelWarning
     val liveModelWarning: StateFlow<String?> = container.liveSessionManager.liveWarningBanner
+    val keyPoolStats: StateFlow<ApiKeyPoolStats> = container.keyPool.stats
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -221,7 +224,6 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _ocrBusy.value = true
             val result = container.restClient.analyzeImageOcr(
-                apiKey = container.preferences.getApiKey(),
                 model = settings.value.plannerModel,
                 jpegBytes = jpegBytes,
                 targetLang = targetLang,
@@ -390,22 +392,21 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { container.database.deleteVaultMacro(id) }
     }
 
-    // Settings, Dynamic Models & Audit Logs
+    // Settings, Bulk API Key Pool, Dynamic Models & Audit Logs
     fun fetchLiveModels() {
-        val apiKey = container.preferences.getApiKey()
-        if (apiKey.isBlank()) {
-            _fetchedModels.value = FetchedModelsResult(errorMessage = "প্রথমে উপরে Gemini API Key এনক্রিপ্ট ও সেভ করুন।")
+        if (container.keyPool.getAllKeys().isEmpty()) {
+            _fetchedModels.value = FetchedModelsResult(errorMessage = "প্রথমে অন্তত একটি Gemini API Key এনক্রিপ্ট ও সেভ করুন।")
             return
         }
         viewModelScope.launch {
             _modelsLoading.value = true
-            val result = container.restClient.fetchAvailableModels(apiKey)
+            val result = container.restClient.fetchAvailableModels()
             _fetchedModels.value = result
             _modelsLoading.value = false
             if (result.errorMessage != null) {
                 _toastMessage.value = result.errorMessage
             } else {
-                _toastMessage.value = "${result.plannerModels.size} টি Planner ও ${result.liveModels.size} টি Live মডেল লোড হয়েছে।"
+                _toastMessage.value = "${result.plannerModels.size} টি Planner ও ${result.liveModels.size} টি Live Bidi মডেল লোড হয়েছে।"
             }
         }
     }
@@ -415,9 +416,44 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         container.liveSessionManager.clearLiveWarning()
     }
 
+    fun saveApiKeysBulk(rawBulkText: String, append: Boolean) {
+        val extracted = ApiKeyPoolManager.extractKeysFromBulkText(rawBulkText)
+        if (extracted.isEmpty()) {
+            _toastMessage.value = "কোনো সঠিক AIzaSy... কী পাওয়া যায়নি।"
+            return
+        }
+        val addedCount = if (append) {
+            container.keyPool.appendKeys(extracted)
+        } else {
+            container.keyPool.replaceKeys(extracted)
+            extracted.size
+        }
+        val all = container.keyPool.getAllKeys()
+        container.preferences.saveApiKeyPool(all)
+        _toastMessage.value = if (append) {
+            "$addedCount টি নতুন কী যোগ হয়েছে (মোট: ${all.size} টি)।"
+        } else {
+            "মোট ${all.size} টি কী AES-GCM এনক্রিপ্ট করে সেভ হয়েছে।"
+        }
+    }
+
+    fun clearAllApiKeys() {
+        container.keyPool.clearAll()
+        container.preferences.saveApiKeyPool(emptyList())
+        _toastMessage.value = "সব API Key মুছে ফেলা হয়েছে।"
+    }
+
+    fun resetKeyPoolHealth() {
+        container.keyPool.resetCooldownsAndDead()
+        _toastMessage.value = "সব কী-এর কুলডাউন রিসেট করা হয়েছে।"
+    }
+
     fun saveApiKey(rawKey: String) {
-        container.preferences.saveApiKey(rawKey)
-        _toastMessage.value = if (rawKey.isBlank()) "API Key মুছে ফেলা হয়েছে।" else "API Key নিরাপদে এনক্রিপ্ট করে সেভ হয়েছে।"
+        if (rawKey.isBlank()) {
+            clearAllApiKeys()
+        } else {
+            saveApiKeysBulk(rawKey, append = false)
+        }
     }
 
     fun updateSettings(transform: (OperatorSettings) -> OperatorSettings) {
