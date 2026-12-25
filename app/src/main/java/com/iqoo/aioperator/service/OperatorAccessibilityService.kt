@@ -249,6 +249,30 @@ class OperatorAccessibilityService : AccessibilityService() {
 
     fun getScreenSizePublic(): Pair<Int, Int> = getScreenDimensions()
 
+    fun getAllWindowsSafe(): List<android.view.accessibility.AccessibilityWindowInfo> {
+        return runCatching { windows.orEmpty() }.getOrDefault(emptyList())
+    }
+
+    fun getRootInActiveWindowSafe(): AccessibilityNodeInfo? {
+        return runCatching { rootInActiveWindow }.getOrNull()
+    }
+
+    suspend fun takeRawScreenshotForScreenCopy(): Bitmap? {
+        return takeSafeScreenshot()
+    }
+
+    fun dismissNotificationShade(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE) }.getOrDefault(false)
+        } else {
+            runCatching {
+                @Suppress("DEPRECATION")
+                sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
+                true
+            }.getOrDefault(false)
+        }
+    }
+
     fun pasteTextPublic(text: String): Boolean = pasteTextIntoFocusedNode(text)
 
     fun takeSystemScreenshot(): Boolean {

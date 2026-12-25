@@ -127,6 +127,16 @@ class LauncherActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        com.iqoo.aioperator.voice.VoiceSessionCoordinator.onActivityStarted()
+    }
+
+    override fun onStop() {
+        com.iqoo.aioperator.voice.VoiceSessionCoordinator.onActivityStopped()
+        super.onStop()
+    }
 }
 
 @Composable

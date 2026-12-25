@@ -301,6 +301,90 @@ class GeminiRestClient(
         }
     }
 
+    data class OcrTextBox(
+        val text: String,
+        val ymin: Int,
+        val xmin: Int,
+        val ymax: Int,
+        val xmax: Int
+    )
+
+    data class ScreenOcrResponse(
+        val boxes: List<OcrTextBox> = emptyList(),
+        val usedModel: String = "",
+        val errorMessage: String? = null
+    )
+
+    /**
+     * Multimodal Vision JSON OCR returning exact Bangla (বাংলা যুক্তাক্ষর) & English text lines
+     * with normalized [ymin, xmin, ymax, xmax] bounding boxes (0..1000 scale).
+     */
+    suspend fun detectScreenTextBoxes(
+        model: String,
+        jpegBytes: ByteArray,
+        fallbackModel: String = OperatorSettings.FALLBACK_PLANNER_MODEL
+    ): ScreenOcrResponse = withContext(Dispatchers.IO) {
+        if (jpegBytes.isEmpty()) {
+            return@withContext ScreenOcrResponse(errorMessage = "Empty screenshot image.")
+        }
+        val systemPrompt = """
+            You are an ultra-accurate OCR engine for mobile screenshots containing Bangla (বাংলা যুক্তাক্ষর) and English Unicode text.
+            Detect every clearly readable text line or distinct text block, including text inside images, banners, chat bubbles, videos, buttons, and canvas views.
+            Preserve exact Bangla conjunct characters and English spelling verbatim. Do NOT translate or summarize.
+            Return STRICT JSON ARRAY ONLY (no markdown, no explanation):
+            [{"text":"exact visible text","box_2d":[ymin,xmin,ymax,xmax]}]
+            where ymin, xmin, ymax, xmax are integers on a 0 to 1000 normalized scale.
+            If no readable text is present, return [].
+        """.trimIndent()
+
+        val outcome = callWithRotationAndModelFallback(
+            primaryModel = model,
+            fallbackModel = fallbackModel,
+            systemInstruction = systemPrompt,
+            textPrompt = "Extract every visible Bangla and English text line with tight box_2d [ymin,xmin,ymax,xmax] coordinates (0..1000).",
+            jpegBytes = jpegBytes,
+            jsonMode = true
+        )
+        val raw = outcome.text ?: return@withContext ScreenOcrResponse(
+            errorMessage = outcome.errorMessage ?: "No API key available or OCR request failed."
+        )
+
+        val boxes = parseOcrBoxArray(raw)
+        ScreenOcrResponse(boxes = boxes, usedModel = outcome.usedModel)
+    }
+
+    private fun parseOcrBoxArray(raw: String): List<OcrTextBox> {
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val arrayText = when {
+            cleaned.startsWith("[") -> cleaned
+            cleaned.indexOf('[') in 0 until cleaned.lastIndexOf(']') ->
+                cleaned.substring(cleaned.indexOf('['), cleaned.lastIndexOf(']') + 1)
+            else -> return emptyList()
+        }
+        return runCatching {
+            val arr = JSONArray(arrayText)
+            val result = mutableListOf<OcrTextBox>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val text = obj.optString("text").trim()
+                val box = obj.optJSONArray("box_2d") ?: continue
+                if (text.isBlank() || box.length() < 4) continue
+                val ymin = box.optInt(0, 0).coerceIn(0, 1000)
+                val xmin = box.optInt(1, 0).coerceIn(0, 1000)
+                val ymax = box.optInt(2, 0).coerceIn(0, 1000)
+                val xmax = box.optInt(3, 0).coerceIn(0, 1000)
+                if (ymax > ymin && xmax > xmin) {
+                    result.add(OcrTextBox(text = text, ymin = ymin, xmin = xmin, ymax = ymax, xmax = xmax))
+                }
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun draftBanglishReply(
         model: String,
         senderName: String,
@@ -452,6 +536,106 @@ class GeminiRestClient(
         }.getOrElse {
             VoiceUnderstandingResult(transcriptBn = raw.trim())
         }
+    }
+
+    /**
+     * Optional Stage-2b speaker fallback: requests Gemini AUDIO modality PCM 24000Hz bytes
+     * using the rotating AQ./AIza key pool with Bearer retry on 401/403.
+     */
+    suspend fun synthesizeBanglaPcm24k(
+        text: String,
+        voiceName: String = "Aoede",
+        forceBearerFallback: Boolean = true
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val clean = text.trim()
+        if (clean.isEmpty() || keyPool.getAllKeys().isEmpty()) return@withContext null
+
+        val ttsModels = listOf("gemini-2.5-flash-preview-tts", "gemini-2.5-flash")
+        for (modelId in ttsModels) {
+            val tried = mutableSetOf<String>()
+            repeat(minOf(3, MAX_KEY_RETRIES)) {
+                val apiKey = keyPool.acquireNextHealthyKey(tried) ?: return@repeat
+                tried.add(apiKey)
+                val pcm = executeAudioSynthesisCall(apiKey, modelId, clean, voiceName, useBearer = apiKey.startsWith("ya29."))
+                    ?: if (forceBearerFallback && ApiKeyPoolManager.isBearerFormat(apiKey)) {
+                        executeAudioSynthesisCall(apiKey, modelId, clean, voiceName, useBearer = true)
+                    } else null
+                if (pcm != null && pcm.isNotEmpty()) {
+                    keyPool.reportSuccess(apiKey)
+                    return@withContext pcm
+                }
+            }
+        }
+        null
+    }
+
+    private fun executeAudioSynthesisCall(
+        apiKey: String,
+        model: String,
+        text: String,
+        voiceName: String,
+        useBearer: Boolean
+    ): ByteArray? {
+        val cleanModel = model.removePrefix("models/")
+        val url = if (useBearer) {
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        } else {
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+        }
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", "Speak clearly in natural Bangladeshi Bangla: $text")))
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put(
+                        "speechConfig",
+                        JSONObject().put(
+                            "voiceConfig",
+                            JSONObject().put(
+                                "prebuiltVoiceConfig",
+                                JSONObject().put("voiceName", voiceName)
+                            )
+                        )
+                    )
+                }
+            )
+        }
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(jsonMedia))
+        if (useBearer) {
+            reqBuilder.header("Authorization", "Bearer $apiKey")
+        }
+        return runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 429 || resp.code == 503) keyPool.reportRateLimit(apiKey)
+                    return@use null
+                }
+                val body = resp.body?.string().orEmpty()
+                val parts = JSONObject(body).optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts") ?: return@use null
+                for (i in 0 until parts.length()) {
+                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                    val mime = inline.optString("mimeType")
+                    val b64 = inline.optString("data")
+                    if (b64.isNotBlank() && mime.startsWith("audio/")) {
+                        return@use Base64.decode(b64, Base64.DEFAULT)
+                    }
+                }
+                null
+            }
+        }.getOrNull()
     }
 
     private data class GenerateOutcome(

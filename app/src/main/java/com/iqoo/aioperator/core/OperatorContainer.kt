@@ -13,12 +13,16 @@ import com.iqoo.aioperator.hardware.HardwareActionController
 import com.iqoo.aioperator.memory.AgentMemoryRepository
 import com.iqoo.aioperator.memory.MacroRecorderManager
 import com.iqoo.aioperator.security.ApiKeyPoolManager
+import com.iqoo.aioperator.reflex.InstantReflexRouter
 import com.iqoo.aioperator.service.AccessibilityWatchdog
 import com.iqoo.aioperator.service.OperatorAccessibilityService
 import com.iqoo.aioperator.voice.BulletproofBanglaVoiceEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -35,6 +39,20 @@ class OperatorContainer private constructor(context: Context) {
     val customerReplyManager = CustomerReplyManager(appContext, database, preferences, restClient, memoryRepository)
     val hardwareController = HardwareActionController(appContext, preferences, restClient)
     val macroRecorder = MacroRecorderManager(appContext)
+
+    private val _requestCallPermissionsEvent = MutableStateFlow(false)
+    val requestCallPermissionsEvent: StateFlow<Boolean> = _requestCallPermissionsEvent.asStateFlow()
+
+    fun consumeCallPermissionsRequest() {
+        _requestCallPermissionsEvent.value = false
+    }
+
+    val instantReflexRouter = InstantReflexRouter(
+        context = appContext,
+        onRequestCallPermissions = {
+            _requestCallPermissionsEvent.value = true
+        }
+    )
 
     lateinit var taskRunner: AutonomousTaskRunner
         private set
@@ -79,7 +97,8 @@ class OperatorContainer private constructor(context: Context) {
             },
             hardwareController = hardwareController,
             customerReplyManager = customerReplyManager,
-            macroRecorder = macroRecorder
+            macroRecorder = macroRecorder,
+            instantReflexRouter = instantReflexRouter
         )
 
         customerReplyManager.onSpeakAnnouncement = { announcement ->
@@ -106,7 +125,8 @@ class OperatorContainer private constructor(context: Context) {
             restClient = restClient,
             memoryRepository = memoryRepository,
             onStartTaskGoal = { goal -> taskRunner.startTask(goal) },
-            onToolCall = ::handleLiveToolCall
+            onToolCall = ::handleLiveToolCall,
+            instantReflexRouter = instantReflexRouter
         )
         clipboardTracker.startTracking()
     }

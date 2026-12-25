@@ -141,6 +141,17 @@ object PermissionHelper {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun hasReadContactsPermission(context: Context): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasFastCallAndContactsPermissions(context: Context): Boolean {
+        return hasCallPhonePermission(context) && hasReadContactsPermission(context)
+    }
+
     private fun safeStart(context: Context, intent: Intent) {
         runCatching {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

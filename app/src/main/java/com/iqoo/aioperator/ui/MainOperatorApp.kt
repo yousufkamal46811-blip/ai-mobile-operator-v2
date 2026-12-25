@@ -1,5 +1,8 @@
 package com.iqoo.aioperator.ui
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -113,6 +116,7 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
         val permissions by viewModel.permissions.collectAsStateWithLifecycle()
         val a11yConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
         val hudRunning by viewModel.hudRunning.collectAsStateWithLifecycle()
+        val screenCopyBubbleRunning by viewModel.screenCopyBubbleRunning.collectAsStateWithLifecycle()
         val playbooks by viewModel.playbooks.collectAsStateWithLifecycle()
         val latestSomFrame by viewModel.latestSomFrame.collectAsStateWithLifecycle()
         val ocrResult by viewModel.ocrResult.collectAsStateWithLifecycle()
@@ -134,6 +138,13 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
         val keyPoolStats by viewModel.keyPoolStats.collectAsStateWithLifecycle()
         val keyEntries by viewModel.keyEntries.collectAsStateWithLifecycle()
         val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+        val requestCallPerms by viewModel.requestCallPermissionsEvent.collectAsStateWithLifecycle()
+
+        val autoCallPermLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) {
+            viewModel.onCallPermissionsGranted()
+        }
 
         val lifecycleOwner = LocalLifecycleOwner.current
         DisposableEffect(lifecycleOwner) {
@@ -150,6 +161,20 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
             if (macroPendingSave) {
                 selectedTab = 3
                 trainingSubTab = 0
+            }
+        }
+
+        LaunchedEffect(requestCallPerms) {
+            if (requestCallPerms) {
+                viewModel.consumeCallPermissionsRequest()
+                if (!PermissionHelper.hasFastCallAndContactsPermissions(context)) {
+                    autoCallPermLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.CALL_PHONE,
+                            Manifest.permission.READ_CONTACTS
+                        )
+                    )
+                }
             }
         }
 
@@ -285,7 +310,15 @@ fun MainOperatorApp(viewModel: OperatorViewModel = viewModel()) {
                                     onCaptureSom = viewModel::captureCurrentSomScreen,
                                     onTranslateLatestSom = { viewModel.runOcrOnLatestSom("Bangla") },
                                     onPickPhotoUri = { uri -> viewModel.runOcrOnPickedUri(uri, "Bangla") },
-                                    onCopyText = viewModel::copyClip
+                                    onCopyText = viewModel::copyClip,
+                                    settings = settings,
+                                    permissions = permissions,
+                                    screenCopyBubbleRunning = screenCopyBubbleRunning,
+                                    onToggleScreenCopyBubble = viewModel::toggleScreenCopyFloating,
+                                    onScanScreenNow = viewModel::scanScreenCopyNow,
+                                    onFixAccessibility = { PermissionHelper.openAccessibilitySettings(context) },
+                                    onFixOverlay = { PermissionHelper.openOverlaySettings(context) },
+                                    onFixBattery = viewModel::requestBatteryKillerOff
                                 )
 
                                 2 -> CustomerOrdersScreen(

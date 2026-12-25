@@ -29,6 +29,8 @@ import com.iqoo.aioperator.memory.AgentMemoryItem
 import com.iqoo.aioperator.memory.MemoryCategory
 import com.iqoo.aioperator.memory.RecordedMacroStep
 import com.iqoo.aioperator.overlay.FloatingOrbService
+import com.iqoo.aioperator.screencopy.ScreenCopyFloatingBubble
+import com.iqoo.aioperator.screencopy.ScreenCopyOverlayManager
 import com.iqoo.aioperator.security.ApiKeyEntry
 import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.security.ApiKeyPoolStats
@@ -37,6 +39,7 @@ import com.iqoo.aioperator.service.OperatorAccessibilityService
 import com.iqoo.aioperator.util.PermissionHelper
 import com.iqoo.aioperator.voice.VoiceOperatorForegroundService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,6 +76,7 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     val latestSomFrame: StateFlow<SomAnnotatedFrame?> = OperatorAccessibilityService.latestFrame
     val accessibilityConnected: StateFlow<Boolean> = OperatorAccessibilityService.isConnected
     val hudRunning: StateFlow<Boolean> = FloatingOrbService.isRunning
+    val screenCopyBubbleRunning: StateFlow<Boolean> = ScreenCopyFloatingBubble.isRunning
 
     private val _permissions = MutableStateFlow(PermissionHelper.snapshot(application))
     val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
@@ -105,6 +109,17 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    val requestCallPermissionsEvent: StateFlow<Boolean> = container.requestCallPermissionsEvent
+
+    fun consumeCallPermissionsRequest() {
+        container.consumeCallPermissionsRequest()
+    }
+
+    fun onCallPermissionsGranted() {
+        container.instantReflexRouter.refreshIndexesAsync()
+        refreshPermissions()
+    }
 
     fun refreshPermissions() {
         _permissions.value = PermissionHelper.snapshot(getApplication())
@@ -349,6 +364,45 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
                 return
             }
             FloatingOrbService.start(ctx)
+        }
+    }
+
+    // Smart Screen Text Select & Copy
+    fun toggleScreenCopyFloating(enabled: Boolean) {
+        val ctx = getApplication<Application>()
+        if (!enabled) {
+            ScreenCopyFloatingBubble.stop(ctx)
+            updateSettings { it.copy(screenCopyFloatingEnabled = false) }
+            showNativeToast("Floating Screen Copy button turned off.")
+            return
+        }
+        if (!PermissionHelper.snapshot(ctx).overlayEnabled) {
+            showNativeToast("Please grant Display Over Other Apps permission first.")
+            PermissionHelper.openOverlaySettings(ctx)
+            return
+        }
+        ScreenCopyFloatingBubble.start(ctx)
+        updateSettings { it.copy(screenCopyFloatingEnabled = true) }
+        showNativeToast("Floating Screen Copy button enabled.")
+    }
+
+    fun scanScreenCopyNow() {
+        val ctx = getApplication<Application>()
+        val snap = PermissionHelper.snapshot(ctx)
+        if (!snap.overlayEnabled) {
+            showNativeToast("Please grant Display Over Other Apps permission first.")
+            PermissionHelper.openOverlaySettings(ctx)
+            return
+        }
+        if (!snap.accessibilityEnabled) {
+            showNativeToast("Please enable Accessibility Service first.")
+            PermissionHelper.openAccessibilitySettings(ctx)
+            return
+        }
+        showNativeToast("Scanning screen in 0.8s...")
+        viewModelScope.launch {
+            delay(800L)
+            ScreenCopyOverlayManager.showAndScan(ctx, startWithImageOcr = false)
         }
     }
 

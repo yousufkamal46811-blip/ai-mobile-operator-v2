@@ -20,16 +20,18 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
+import android.content.ComponentName
 import android.util.Base64
 import com.iqoo.aioperator.agent.LocalActionRouter
 import com.iqoo.aioperator.agent.LocalRouteResult
 import com.iqoo.aioperator.data.LiveSessionState
 import com.iqoo.aioperator.data.OperatorPreferences
 import com.iqoo.aioperator.memory.AgentMemoryRepository
+import com.iqoo.aioperator.reflex.InstantReflexResult
+import com.iqoo.aioperator.reflex.InstantReflexRouter
 import com.iqoo.aioperator.security.ApiKeyPoolManager
 import com.iqoo.aioperator.service.OperatorAccessibilityService
+import com.iqoo.aioperator.voice.GuaranteedBanglaSpeaker
 import com.iqoo.aioperator.voice.VoiceSessionCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +63,8 @@ class GeminiLiveSessionManager(
     private val restClient: GeminiRestClient,
     private val memoryRepository: AgentMemoryRepository,
     private val onStartTaskGoal: (String) -> Unit,
-    private val onToolCall: (name: String, args: JSONObject) -> String
+    private val onToolCall: (name: String, args: JSONObject) -> String,
+    private val instantReflexRouter: InstantReflexRouter? = null
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -80,8 +83,15 @@ class GeminiLiveSessionManager(
     private var micJob: Job? = null
     private var screenFrameJob: Job? = null
     private var speechRecognizer: SpeechRecognizer? = null
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
+    private val speaker = GuaranteedBanglaSpeaker(
+        context = appContext,
+        geminiPcmFallbackProvider = { text ->
+            restClient.synthesizeBanglaPcm24k(
+                text = text,
+                voiceName = preferences.settings.value.voiceName
+            )
+        }
+    )
 
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
@@ -102,6 +112,24 @@ class GeminiLiveSessionManager(
     @Volatile
     private var turnHadAudioBytes = false
 
+    @Volatile
+    private var lastHybridPartial = ""
+
+    @Volatile
+    private var lastHybridCommit = ""
+
+    @Volatile
+    private var lastHybridCommitAtMs = 0L
+
+    private val hybridPartialCommitRunnable = Runnable {
+        val pending = lastHybridPartial.trim()
+        if (pending.isNotBlank() && hybridLoopActive && !isModelSpeaking) {
+            clearHybridPartial()
+            destroySpeechRecognizer()
+            commitHybridUtterance(pending)
+        }
+    }
+
     private val triedWsKeys = mutableSetOf<String>()
     private val turnTranscriptBuilder = StringBuilder()
 
@@ -118,53 +146,42 @@ class GeminiLiveSessionManager(
         _liveWarningBanner.value = null
     }
 
-    init {
-        runCatching {
-            val googleTtsInstalled = runCatching {
-                appContext.packageManager.getPackageInfo("com.google.android.tts", 0)
-                true
-            }.getOrDefault(false)
-            val listener = TextToSpeech.OnInitListener { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    val bdLocale = Locale("bn", "BD")
-                    val res = tts?.setLanguage(bdLocale)
-                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        val fallbackRes = tts?.setLanguage(Locale("bn", "IN"))
-                        if (fallbackRes == TextToSpeech.LANG_MISSING_DATA || fallbackRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                            tts?.setLanguage(Locale.US)
-                        }
-                    }
-                    tts?.setSpeechRate(0.98f)
-                    tts?.setPitch(1.0f)
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            isModelSpeaking = true
-                        }
+    private fun clearHybridPartial() {
+        mainHandler.removeCallbacks(hybridPartialCommitRunnable)
+        lastHybridPartial = ""
+    }
 
-                        override fun onDone(utteranceId: String?) {
-                            isModelSpeaking = false
-                            if (hybridLoopActive) {
-                                mainHandler.postDelayed({ startHybridListeningCycle() }, 350L)
-                            }
-                        }
+    private fun commitHybridUtterance(raw: String) {
+        val clean = raw.trim()
+        if (clean.isBlank()) return
+        val now = System.currentTimeMillis()
+        if (clean.equals(lastHybridCommit, ignoreCase = true) && now - lastHybridCommitAtMs < 3_000L) {
+            return
+        }
+        lastHybridCommit = clean
+        lastHybridCommitAtMs = now
+        clearHybridPartial()
+        handleRecognizedSpeech(clean)
+    }
 
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            isModelSpeaking = false
-                            if (hybridLoopActive) {
-                                mainHandler.postDelayed({ startHybridListeningCycle() }, 500L)
-                            }
-                        }
-                    })
-                    ttsReady = true
-                }
-            }
-            tts = if (googleTtsInstalled) {
-                TextToSpeech(appContext, listener, "com.google.android.tts")
-            } else {
-                TextToSpeech(appContext, listener)
+    private fun resolvePreferredGoogleRecognizer(): ComponentName? {
+        val candidates = listOf(
+            ComponentName("com.google.android.tts", "com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService"),
+            ComponentName("com.google.android.googlequicksearchbox", "com.google.android.voicesearch.serviceapi.GoogleRecognitionService")
+        )
+        val installed = runCatching {
+            appContext.packageManager.queryIntentServices(Intent("android.speech.RecognitionService"), 0)
+        }.getOrDefault(emptyList())
+        for (cand in candidates) {
+            if (installed.any { it.serviceInfo.packageName == cand.packageName && it.serviceInfo.name == cand.className }) {
+                return cand
             }
         }
+        val anyGoogle = installed.firstOrNull {
+            it.serviceInfo.packageName == "com.google.android.tts" ||
+                it.serviceInfo.packageName == "com.google.android.googlequicksearchbox"
+        }
+        return anyGoogle?.let { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
     }
 
     fun startLiveCall() {
@@ -318,7 +335,12 @@ class GeminiLiveSessionManager(
                     return@post
                 }
 
-                val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+                val googleComp = resolvePreferredGoogleRecognizer()
+                val sr = if (googleComp != null) {
+                    SpeechRecognizer.createSpeechRecognizer(appContext, googleComp)
+                } else {
+                    SpeechRecognizer.createSpeechRecognizer(appContext)
+                }
                 speechRecognizer = sr
                 sr.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
@@ -337,30 +359,54 @@ class GeminiLiveSessionManager(
                     }
 
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
-                    override fun onEndOfSpeech() = Unit
+                    override fun onEndOfSpeech() {
+                        if (lastHybridPartial.isNotBlank() && hybridLoopActive && !isModelSpeaking) {
+                            mainHandler.removeCallbacks(hybridPartialCommitRunnable)
+                            mainHandler.postDelayed(hybridPartialCommitRunnable, 800L)
+                        }
+                    }
 
                     override fun onError(error: Int) {
                         if (!hybridLoopActive || isModelSpeaking) return
+                        if (lastHybridPartial.isNotBlank()) {
+                            val pending = lastHybridPartial.trim()
+                            clearHybridPartial()
+                            destroySpeechRecognizer()
+                            commitHybridUtterance(pending)
+                            return
+                        }
                         // Continuously auto-restart listening on silence/timeout/no-match errors
                         val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L
                         mainHandler.postDelayed({ startHybridListeningCycle() }, delayMs)
                     }
 
                     override fun onResults(results: Bundle?) {
+                        mainHandler.removeCallbacks(hybridPartialCommitRunnable)
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val spoken = matches?.firstOrNull()?.trim().orEmpty()
-                        if (spoken.isNotBlank()) {
-                            handleRecognizedSpeech(spoken)
-                        } else if (hybridLoopActive) {
+                        val effective = spoken.ifBlank { lastHybridPartial.trim() }
+                        clearHybridPartial()
+                        if (effective.isNotBlank()) {
+                            commitHybridUtterance(effective)
+                        } else if (hybridLoopActive && !isModelSpeaking) {
                             mainHandler.postDelayed({ startHybridListeningCycle() }, 350L)
                         }
                     }
 
                     override fun onPartialResults(partialResults: Bundle?) {
+                        if (!hybridLoopActive || isModelSpeaking) return
                         val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()?.trim().orEmpty()
                         if (partial.isNotBlank()) {
+                            lastHybridPartial = partial
                             _lastTranscript.value = "আপনি বলছেন: $partial"
+                            val delayMs = if (instantReflexRouter?.looksLikeInstantReflexCommand(partial) == true) {
+                                700L
+                            } else {
+                                1_200L
+                            }
+                            mainHandler.removeCallbacks(hybridPartialCommitRunnable)
+                            mainHandler.postDelayed(hybridPartialCommitRunnable, delayMs)
                         }
                     }
 
@@ -385,6 +431,28 @@ class GeminiLiveSessionManager(
 
     private fun handleRecognizedSpeech(userSpeech: String) {
         _lastTranscript.value = "আপনি বলেছেন: $userSpeech"
+
+        // Execute Siri-style zero-wait reflex on millisecond 0 BEFORE any LLM wait!
+        when (val reflex = instantReflexRouter?.tryExecuteReflexNow(userSpeech)) {
+            is InstantReflexResult.EmergencyStop -> {
+                _lastTranscript.value = reflex.spokenBangla
+                mainHandler.post { speakLocalTts(reflex.spokenBangla) }
+                return
+            }
+            is InstantReflexResult.Executed -> {
+                _lastTranscript.value = "উত্তর: ${reflex.spokenBangla}"
+                mainHandler.post { speakLocalTts(reflex.spokenBangla) }
+                return
+            }
+            is InstantReflexResult.LaunchedWithSubGoal -> {
+                _lastTranscript.value = "উত্তর: ${reflex.spokenBangla}"
+                mainHandler.post { speakLocalTts(reflex.spokenBangla) }
+                scope.launch { onStartTaskGoal(reflex.remainingGoal) }
+                return
+            }
+            InstantReflexResult.NotHandled, null -> Unit
+        }
+
         _state.value = LiveSessionState.Speaking("ভাবছি...", "উত্তর তৈরি করছি...")
         scope.launch {
             // 0) Priority: Trained custom workflows first
@@ -437,15 +505,9 @@ class GeminiLiveSessionManager(
                 memoryInjection = memoryRepository.buildPromptInjectionBlock(userSpeech)
             )
             val cleanReply = stripMarkdownForSpeech(reply)
-            _lastTranscript.value = cleanReply
+            _lastTranscript.value = "উত্তর: $cleanReply"
             _state.value = LiveSessionState.Speaking(cleanReply, "বলছি...")
             speakLocalTts(cleanReply)
-
-            // Safety fallback timer in case TTS utterance callback isn't fired on some ROMs
-            if (!ttsReady) {
-                delay(1800L)
-                if (hybridLoopActive) startHybridListeningCycle()
-            }
         }
     }
 
@@ -471,9 +533,10 @@ class GeminiLiveSessionManager(
 
     fun stopLiveCall() {
         hybridLoopActive = false
+        clearHybridPartial()
         mainHandler.post { destroySpeechRecognizer() }
         stopWebSocketOnly()
-        runCatching { tts?.stop() }
+        speaker.stop()
         isModelSpeaking = false
         turnHadAudioBytes = false
         turnTranscriptBuilder.clear()
@@ -488,7 +551,7 @@ class GeminiLiveSessionManager(
             audioTrack?.flush()
             audioTrack?.play()
         }
-        runCatching { tts?.stop() }
+        speaker.stop()
     }
 
     fun sendUserText(text: String) {
@@ -524,22 +587,23 @@ class GeminiLiveSessionManager(
     fun speakLocalTts(text: String) {
         val spoken = stripMarkdownForSpeech(text)
         if (spoken.isBlank()) return
-        routeAudioToSpeakerIfNoHeadset()
-        _lastTranscript.value = spoken
-        if (ttsReady) {
-            mainHandler.post {
-                runCatching {
-                    val attrs = AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                    tts?.setAudioAttributes(attrs)
-                    tts?.setSpeechRate(0.98f)
-                    tts?.setPitch(1.0f)
-                    tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "op_${System.currentTimeMillis()}")
+        clearHybridPartial()
+        isModelSpeaking = true
+        _lastTranscript.value = "উত্তর: $spoken"
+        _state.value = LiveSessionState.Speaking(spoken, "বলছি...")
+        speaker.speak(
+            text = spoken,
+            onBeforeAudio = {
+                destroySpeechRecognizer()
+                routeAudioToSpeakerIfNoHeadset()
+            },
+            onFinished = {
+                isModelSpeaking = false
+                if (hybridLoopActive) {
+                    mainHandler.postDelayed({ startHybridListeningCycle() }, 350L)
                 }
             }
-        }
+        )
     }
 
     private fun stripMarkdownForSpeech(input: String): String {
@@ -998,7 +1062,6 @@ class GeminiLiveSessionManager(
 
     fun release() {
         stopLiveCall()
-        runCatching { tts?.shutdown() }
-        tts = null
+        speaker.release()
     }
 }

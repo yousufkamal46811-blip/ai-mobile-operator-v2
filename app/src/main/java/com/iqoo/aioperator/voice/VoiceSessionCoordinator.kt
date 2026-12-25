@@ -23,6 +23,42 @@ object VoiceSessionCoordinator {
     private val _owner = MutableStateFlow(MicOwner.NONE)
     val owner: StateFlow<MicOwner> = _owner.asStateFlow()
 
+    private val foregroundCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val _isAppInForeground = MutableStateFlow(false)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    fun onActivityStarted() {
+        if (foregroundCount.incrementAndGet() > 0) {
+            _isAppInForeground.value = true
+        }
+    }
+
+    fun onActivityStopped() {
+        val next = foregroundCount.decrementAndGet().coerceAtLeast(0)
+        foregroundCount.set(next)
+        _isAppInForeground.value = next > 0
+    }
+
+    /**
+     * Smart Wake-Word Bypass:
+     * Bypass "জিনি" whenever:
+     * - the AI Mobile Operator app screen is visible in the foreground, OR
+     * - Live Call WebSocket is active, OR
+     * - user directly tapped Orb / "কথা বলুন" / Ghost HUD / Assist Overlay (!requireWakeWordFlag), OR
+     * - still inside the 45-second active conversation window after waking/replying.
+     */
+    fun shouldBypassWakeWord(
+        explicitBypass: Boolean,
+        requireWakeWordFlag: Boolean,
+        activeWindowUntilMs: Long
+    ): Boolean {
+        if (explicitBypass) return true
+        if (!requireWakeWordFlag) return true
+        if (_isAppInForeground.value) return true
+        if (currentOwner == MicOwner.LIVE_WEBSOCKET) return true
+        return System.currentTimeMillis() <= activeWindowUntilMs
+    }
+
     /**
      * Atomically acquires microphone ownership.
      * If a different owner currently holds the mic, its eviction callback runs immediately

@@ -101,11 +101,21 @@ fun LogsSettingsScreen(
     val context = LocalContext.current
     var cameraGranted by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var callGranted by remember { mutableStateOf(PermissionHelper.hasCallPhonePermission(context)) }
+    var contactsGranted by remember { mutableStateOf(PermissionHelper.hasReadContactsPermission(context)) }
     val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         cameraGranted = granted
     }
     val callPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         callGranted = granted
+    }
+    val callAndContactsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        callGranted = result[Manifest.permission.CALL_PHONE] == true || PermissionHelper.hasCallPhonePermission(context)
+        contactsGranted = result[Manifest.permission.READ_CONTACTS] == true || PermissionHelper.hasReadContactsPermission(context)
+        if (contactsGranted) {
+            com.iqoo.aioperator.core.OperatorContainer.getOrNull(context)?.instantReflexRouter?.refreshIndexesAsync()
+        }
     }
     var bulkKeyInput by remember { mutableStateOf("") }
     var customPlannerInput by remember { mutableStateOf(settings.plannerModel) }
@@ -677,6 +687,30 @@ fun LogsSettingsScreen(
                     modifier = Modifier.fillMaxWidth().height(48.dp)
                 ) {
                     Text("Default Digital Assistant সেট করুন", color = CyanAccent)
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        callAndContactsLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.CALL_PHONE,
+                                Manifest.permission.READ_CONTACTS
+                            )
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (callGranted && contactsGranted) EmeraldReady else CyanAccent,
+                        contentColor = ObsidianBg
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("fast_call_contacts_perm_button")
+                ) {
+                    Text(
+                        if (callGranted && contactsGranted) "✓ দ্রুত কল ও কন্টাক্ট পারমিশন চালু"
+                        else "📞 দ্রুত কল ও কন্টাক্ট পারমিশন অন করুন"
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(

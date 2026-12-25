@@ -132,4 +132,14 @@ class AssistOverlayActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        VoiceSessionCoordinator.onActivityStarted()
+    }
+
+    override fun onStop() {
+        VoiceSessionCoordinator.onActivityStopped()
+        super.onStop()
+    }
 }

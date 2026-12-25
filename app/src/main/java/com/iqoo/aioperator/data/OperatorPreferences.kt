@@ -52,6 +52,7 @@ class OperatorPreferences(context: Context) {
             bgAutoReplyEnabled = prefs.getBoolean(KEY_BG_AUTO_REPLY, false),
             homeLauncherEnabled = prefs.getBoolean(KEY_HOME_LAUNCHER_ENABLED, false),
             accessibilityWatchdogEnabled = prefs.getBoolean(KEY_A11Y_WATCHDOG, true),
+            screenCopyFloatingEnabled = prefs.getBoolean(KEY_SCREEN_COPY_FLOATING, false),
             quietHoursEnabled = prefs.getBoolean(KEY_QUIET_ENABLED, false),
             quietStartHour = prefs.getInt(KEY_QUIET_START, 23),
             quietEndHour = prefs.getInt(KEY_QUIET_END, 7),
@@ -158,6 +159,7 @@ class OperatorPreferences(context: Context) {
             .putBoolean(KEY_BG_AUTO_REPLY, next.bgAutoReplyEnabled)
             .putBoolean(KEY_HOME_LAUNCHER_ENABLED, next.homeLauncherEnabled)
             .putBoolean(KEY_A11Y_WATCHDOG, next.accessibilityWatchdogEnabled)
+            .putBoolean(KEY_SCREEN_COPY_FLOATING, next.screenCopyFloatingEnabled)
             .putBoolean(KEY_QUIET_ENABLED, next.quietHoursEnabled)
             .putInt(KEY_QUIET_START, next.quietStartHour)
             .putInt(KEY_QUIET_END, next.quietEndHour)
@@ -203,6 +205,7 @@ class OperatorPreferences(context: Context) {
         private const val KEY_BG_AUTO_REPLY = "bg_auto_reply_enabled"
         private const val KEY_HOME_LAUNCHER_ENABLED = "home_launcher_enabled"
         private const val KEY_A11Y_WATCHDOG = "accessibility_watchdog_enabled"
+        private const val KEY_SCREEN_COPY_FLOATING = "screen_copy_floating_enabled"
         private const val KEY_QUIET_ENABLED = "quiet_enabled"
         private const val KEY_QUIET_START = "quiet_start"
         private const val KEY_QUIET_END = "quiet_end"

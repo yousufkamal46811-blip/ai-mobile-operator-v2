@@ -107,6 +107,7 @@ data class OperatorSettings(
     val bgAutoReplyEnabled: Boolean = false,
     val homeLauncherEnabled: Boolean = false,
     val accessibilityWatchdogEnabled: Boolean = true,
+    val screenCopyFloatingEnabled: Boolean = false,
     val quietHoursEnabled: Boolean = false,
     val quietStartHour: Int = 23,
     val quietEndHour: Int = 7,

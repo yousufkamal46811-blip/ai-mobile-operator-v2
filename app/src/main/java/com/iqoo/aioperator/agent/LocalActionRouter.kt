@@ -108,11 +108,13 @@ object LocalActionRouter {
             return LocalRouteResult.EmergencyStop("জি বস, সব কাজ এখনই থামিয়ে দিয়েছি।")
         }
 
-        // 1) Instant status check (<150ms, 0 API quota)
-        if (lower.contains("শুনতে পাচ্ছ") || lower.contains("শুনছো") || lower == "আছো" ||
-            lower == "হ্যালো" || lower == "hello" || lower == "are you listening"
+        // 1) Instant status check (<150ms, 0 API quota) — short pings only so real questions go to AI
+        if (lower.length <= 28 && (
+                lower.contains("শুনতে পাচ্ছ") || lower.contains("শুনছো") || lower == "আছো" ||
+                    lower == "হ্যালো" || lower == "hello" || lower == "are you listening"
+                )
         ) {
-            return LocalRouteResult.Handled("জি বস, আমি একদম স্পষ্ট শুনতে পাচ্ছি। বলুন, কী করতে হবে?")
+            return LocalRouteResult.Handled("জি বস, আমি স্পষ্ট শুনছি। বলুন, কী জানতে বা করতে চান?")
         }
 
         // 2) Instant time query
